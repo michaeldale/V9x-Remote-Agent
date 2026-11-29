@@ -4,7 +4,8 @@
 
 Protocol v1 is **unauthenticated and unencrypted by design**. Anyone who can
 open a TCP connection to the agent port (default 9869) has full control of
-the guest: arbitrary execution, file read/write, reboot and shutdown. This is
+the guest: arbitrary execution, file read/write, reboot and shutdown (and on
+the DOS build, 0.20.0+, direct memory and I/O port read/write). This is
 a deliberate trade-off for a disposable development sandbox on a 1998-era
 guest OS, documented in [docs/design.md](docs/design.md).
 

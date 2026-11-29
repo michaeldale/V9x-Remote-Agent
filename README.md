@@ -151,7 +151,7 @@ The details, for the curious: [docs/remote-help.md](docs/remote-help.md).
 |---|---|---|
 | Windows 95, 98, 98 SE, Me | `V9XAGNT.EXE` | The primary target. Starts from `RunServices` before anyone logs on. Every verb, including `reset`. |
 | Windows 2000 | `V9XAGNT.EXE` (same binary) | Since 0.9.0. Starts from `HKLM\...\Run` at logon, so pair it with autologon. Install with `SETUP.EXE` as an administrator. `shell` runs `CMD.EXE /C`; reboot and shutdown take `SeShutdownPrivilege`; `inventory` reads the NT registry and Configuration Manager. `reset` is Windows 9x only. |
-| DOS | `V9XAGNT.EXE` (separate DOS/4GW build) | Exec and file transfer only; see below. |
+| DOS | `V9XAGNT.EXE` (separate DOS/4GW build) | Exec, file transfer and DOS-only hardware probes; see below. |
 
 The Windows 9x and Windows 2000 agent is one executable with one audited
 import table: every difference is chosen at run time from `GetVersion()`,
@@ -165,6 +165,9 @@ TCP/IP) speaks the same wire protocol, so the same `v9xctl.ps1` and MCP tooling
 drive it. It keeps command execution and CRC-verified file transfer plus the
 HELLO/PING/INFO handshake; the Win32-only extras (screenshot, input, power,
 hot-update, HTTP download) and live exec streaming/cancel/timeout are dropped.
+Since 0.20.0 a detached exec hands the machine over to the job (started by
+`V9XLOOP.BAT`, which restarts the agent afterwards), and DOS-only probes read
+and write memory and I/O ports, read the text screen, type keys and reboot.
 Build with `scripts\build-guest-dos.ps1`; see [docs/dos-agent.md](docs/dos-agent.md).
 
 ## Quickstart
@@ -340,6 +343,9 @@ isolated development network. Details in [SECURITY.md](SECURITY.md).
 
 Working notes, newest first:
 
+- [docs/issues/2026-11-29-dos-agent-stray-connection-wedges.md](docs/issues/2026-11-29-dos-agent-stray-connection-wedges.md):
+  open; under 86Box SLiRP a stray connection after a short call can hold
+  the DOS agent's only client slot (0.19.0 too)
 - [docs/issues/2026-11-13-ut2004-session-update-and-wait-problems.md](docs/issues/2026-11-13-ut2004-session-update-and-wait-problems.md):
   a hot update to 0.17.0 that left a physical Win98 SE machine with no
   agent until a restart; `-WaitForAgent` overflowing at attempt 32;

@@ -471,6 +471,12 @@ function ConvertFrom-V9xListPayload {
 # need V9X_CAP_FILE_TOOLS 0x00040000; PROCESS_LIST 0x0080 / PROCESS_KILL
 # 0x0081 need 0x00080000; REG_QUERY 0x0090 needs 0x00100000.
 
+# ---- DOS agent probes (agent 0.20.0+, DOS build only) ------------------
+# MEM_READ 0x00B0, MEM_WRITE 0x00B1, IO_IN 0x00B2, IO_OUT 0x00B3 need
+# V9X_CAP_DOS_HW_ACCESS 0x40000000; SCREEN 0x00B4, KEYS 0x00B5, REBOOT_DOS
+# 0x00B6 need V9X_CAP_DOS_CONSOLE 0x80000000. Responses are 0x80Bx. Payloads
+# are in docs\protocol.md; there is no v9xctl verb for them yet.
+
 # ---- Activity log (agent 0.15.0+) --------------------------------------
 # EVENT_NOTE 0x00A0 (one string, 1-200 ASCII characters) -> 0x80A0, empty;
 # needs V9X_CAP_EVENT_LOG 0x00800000. The guest writes "Developer: <text>"

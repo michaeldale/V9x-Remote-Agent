@@ -16,12 +16,70 @@ the protocol has a single source of truth.
 |------|----------|-------|
 | Handshake / health | HELLO, PING, INFO | INFO reports the DOS version and the reduced capability mask. |
 | Execution | EXEC (direct + shell) | Runs to completion, then returns stdout. |
+| Detached execution (0.20.0+) | EXEC with the detach option | A handoff to `V9XLOOP.BAT`; see below. Only when `V9XLOOP.BAT` started the agent. |
 | File transfer | STAT, LIST, MKDIR, upload, download-read | CRC32-verified, transactional upload. |
+| Probes (0.20.0+) | MEM_READ/WRITE, IO_IN/OUT, SCREEN, KEYS, REBOOT_DOS | DOS-only; wire formats in [protocol.md](protocol.md#dos-agent-probes-0200). |
 
 Dropped versus the Win9x agent (DOS has no equivalent, capability bits cleared):
-live exec streaming, cancel, timeout, stderr capture, detach; screenshot, input
+live exec streaming, cancel, timeout, stderr capture; screenshot, input
 injection, power control, hot-update, HTTP download, inventory; concurrent
 connections.
+
+### Detached execution: the handoff (0.20.0+)
+
+DOS runs one program at a time, so a detached job cannot run beside the agent.
+The agent writes it to `C:\V9XREMOT\RUNJOB.BAT` (changing to the job's drive
+and directory first, with every `%` doubled so the command reaches the program
+as sent), replies with the `DETACHED` flag, and exits with errorlevel 3.
+`V9XLOOP.BAT` runs the job with the agent unloaded, which leaves the program
+the memory the agent and DOS/4GW held (about 100 KB on an IBM 5160 with an
+Inboard 386), and then starts the agent again. Nothing is redirected: a game or
+benchmark keeps the screen, and a caller wanting output adds `> file`.
+
+`V9XLOOP.BAT` sets `V9XLOOP=1`, and the agent advertises `EXEC_DETACH` only
+when it sees that variable. An agent started straight from `AUTOEXEC.BAT` (the
+pre-0.20.0 setup) refuses a detached exec with `UNSUPPORTED_OPERATION`, since
+nothing would start it again.
+
+Taking the machine back: the agent prints its address and waits in 250 ms
+slices, so Esc at its screen ends it with errorlevel 4 and `V9XLOOP.BAT` stops
+at a DOS prompt. A file `C:\V9XREMOT\OFF` keeps it off until deleted.
+`V9XLOOP.BAT` runs the agent from `C:\V9XREMOT`, because the DOS/4GW stub
+looks for `DOS4GW.EXE` in the current directory and on `PATH` ("Can't run
+DOS/4G(W)" otherwise). It asks nothing at start: `CHOICE` is missing on some
+DOS installs (FreeDOS lite), and Esc at the agent's screen does the job.
+
+A client silent for 120 s between requests, or for 30 s partway through a
+frame, is dropped, so a host that vanished without closing cannot hold the
+only client slot. Host tools connect per call, so this does not cut a live
+session.
+
+### Probes (0.20.0+)
+
+Memory and I/O port read/write, the text screen with cursor, keys into the
+BIOS keyboard buffer, and warm or cold reboot, between programs while the
+agent is in the foreground. The command set and the reboot steps follow Kevin
+Moonlight's [COMrade](https://github.com/yyzkevin/COMrade) (MIT), which does
+the same over serial; no code is copied. Contributed by Mike Lycett for an IBM
+5160 with an Intel Inboard 386/PC.
+
+- Memory covers the first megabyte (used directly: DOS/4GW maps it one to
+  one) and the HMA (reached through a DPMI physical mapping, so it also works
+  under EMM386). A range may not cross the 1 MB line.
+- Keys are for the next program: the agent stops reading the keyboard for Esc
+  until the BIOS buffer is empty again, so it neither eats them nor quits on
+  a sent Esc.
+- Reboot writes `C:\V9XREMOT\TEMP\REBOOT.COM` before replying (a write
+  failure is an error reply), then runs it after the connection closes: warm
+  flag at 40:72h, `FEh` to port 64h on an AT, far jump to `FFFF:0000`.
+  If the spawn fails the agent logs `reboot-failed` and listens again.
+
+There is no `v9xctl` verb or MCP tool for the probes yet.
+
+Watt-32 note: with the fast packet receiver under DOS/4GW, `_eth_init()`
+clears the Tx buffer with `sizeof(link_Packet)` (1,570 bytes) where 1,524 are
+allocated, overwriting the next DOS memory block, after which `system()` fails
+with `ENOMEM`. Build Watt-32 with the one-line fix from gvanem/Watt-32#133.
 
 Install ID (0.8.0+): on first start the agent generates an `install_id`
 and appends it to `C:\V9XREMOT\AGENT.INI` (logged as `install-id-created`).
@@ -69,7 +127,7 @@ its BSD-socket API and provide a 32-bit flat Watcom import library
 This compiles `src\common\*` + `src\guest-dos\*` with `wcc386 -bt=dos -mf`, links
 with `wlink system dos4g` against Watt-32, and assembles `build\dos-install\`
 with `V9XAGNT.EXE`, `DOS4GW.EXE`, `AGENT.INI`, `WATTCP.CFG`, `INSTALL.BAT`,
-`README.TXT` and `SHA256.TXT`. There is no PE import audit (that check in
+`V9XLOOP.BAT`, `README.TXT` and `SHA256.TXT`. There is no PE import audit (that check in
 `build-guest.ps1` is Win32-specific).
 
 ## Deploy
@@ -82,11 +140,13 @@ with `V9XAGNT.EXE`, `DOS4GW.EXE`, `AGENT.INI`, `WATTCP.CFG`, `INSTALL.BAT`,
 
    ```
    SET WATTCP.CFG=C:\V9XREMOT
-   C:\V9XREMOT\V9XAGNT.EXE
+   C:\V9XREMOT\V9XLOOP.BAT
    ```
 
-   The agent runs in the foreground and never returns, so it is the last line of
-   `AUTOEXEC.BAT`; the box becomes a dedicated agent.
+   `V9XLOOP.BAT` is the last line of `AUTOEXEC.BAT`: it runs the agent in the
+   foreground and restarts it after a detached job. When upgrading from an
+   older install, replace a `C:\V9XREMOT\V9XAGNT.EXE` line with it; left as it
+   is, everything but detached exec still works.
 
 ## Ready-made 86Box test VM
 

@@ -2,6 +2,43 @@
 
 All notable changes to the V9x Remote Agent. Dates are in YYYY-MM-DD.
 
+## 0.20.0 (2026-11-29)
+
+### Added
+- DOS agent: detached exec as a handoff. The agent writes the job to
+  `C:\V9XREMOT\RUNJOB.BAT`, replies `DETACHED` and exits with errorlevel 3;
+  the new `V9XLOOP.BAT` (last line of `AUTOEXEC.BAT`) runs the job with the
+  agent's memory free and starts the agent again. `EXEC_DETACH` is offered
+  only when `V9XLOOP.BAT` started the agent, so an older `AUTOEXEC.BAT` that
+  starts `V9XAGNT.EXE` itself keeps refusing detach instead of losing the
+  agent. `INSTALL.BAT` copies `V9XLOOP.BAT` and points at it.
+- DOS agent probes: memory and I/O port read/write, the text screen, keys
+  into the BIOS keyboard buffer, warm or cold reboot (messages
+  `0x00B0`-`0x00B6`, capabilities `0x40000000` and `0x80000000`, now
+  reserved in `protocol.h`; the capability word is full). The command set
+  and reboot steps follow Kevin Moonlight's COMrade (MIT). No `v9xctl` verb
+  or MCP tool yet.
+- DOS agent: Esc at the agent's screen ends it with errorlevel 4, and
+  `V9XLOOP.BAT` stops at a prompt; a file `C:\V9XREMOT\OFF` keeps the
+  agent off. The agent prints its address.
+- Contributed by Mike1978uk (GitHub PR 2), tested on an IBM 5160 with an
+  Intel Inboard 386/PC and in 86Box, then reworked here: HMA access through
+  a DPMI mapping (EMM386-safe), keys sent by the probe are no longer read
+  by the agent's Esc check, `%` in a detached command is doubled, a reboot
+  whose program cannot be written is an error reply, `MEM_READ` below
+  linear 4096 (vector table, BIOS data area) works (Watt-32's `send()`
+  refuses such buffers, which dropped the connection), and `V9XLOOP.BAT`
+  runs the agent from `C:\V9XREMOT` (DOS/4GW stub) with no `CHOICE` prompt
+  (missing on FreeDOS lite). Live-tested in 86Box on FreeDOS 1.3: exec,
+  put/get, every probe, the handoff and a warm reboot.
+
+### Fixed
+- DOS agent: INFO and HELLO reported the local address byte-reversed.
+- DOS agent: a client silent for 120 s between requests, or 30 s inside a
+  frame, is dropped instead of holding the only client slot forever.
+- DOS agent: the last reply now leaves before the agent exits for a handoff
+  or reboot.
+
 ## 0.19.0 (2026-11-18)
 
 ### Added

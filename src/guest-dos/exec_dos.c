@@ -92,7 +92,7 @@ static int v9x_append_text(char *target, unsigned long capacity,
    append stdout redirection to the capture file. Mirrors v9x_build_command_line
    in src\guest\execute.c; the redirect is the DOS-specific addition. */
 static int v9x_build_command_line(const V9xDosJob *job, char *target,
-                                  unsigned long capacity)
+                                  unsigned long capacity, int redirect)
 {
     unsigned long offset = 0ul;
     target[0] = '\0';
@@ -110,8 +110,52 @@ static int v9x_build_command_line(const V9xDosJob *job, char *target,
             }
         }
     }
+    if (!redirect) return 1;
     return v9x_append_text(target, capacity, &offset, " > ") &&
            v9x_append_text(target, capacity, &offset, V9X_DOS_EXEC_OUT);
+}
+
+/* Write a detached job for V9XLOOP.BAT. No redirect: a game or benchmark keeps
+   the screen, and a caller wanting output adds its own "> file". */
+/* One batch line, with each % doubled: in a .BAT file COMMAND.COM expands
+   %NAME% and %1, so "50%" or "%PATH%" would otherwise not reach the program
+   as sent (system() runs the synchronous exec without that expansion). */
+static int v9x_put_batch_line(FILE *file, const char *prefix, const char *text)
+{
+    if (fputs(prefix, file) < 0) return 0;
+    for (; *text != '\0'; ++text) {
+        if (*text == '%' && fputc('%', file) == EOF) return 0;
+        if (fputc(*text, file) == EOF) return 0;
+    }
+    return fputc('\n', file) != EOF;
+}
+
+static int v9x_write_runjob(const V9xDosJob *job)
+{
+    char command_line[2400];
+    char drive[3];
+    FILE *file;
+    int ok;
+    if (!v9x_build_command_line(job, command_line, sizeof(command_line), 0)) {
+        errno = EINVAL;
+        return 0;
+    }
+    file = fopen(V9X_DOS_RUNJOB, "w");
+    if (file == 0) return 0;
+    ok = fputs("@ECHO OFF\n", file) >= 0;
+    if (ok && job->directory[0] != '\0') {
+        if (job->directory[1] == ':') {
+            drive[0] = job->directory[0];
+            drive[1] = ':';
+            drive[2] = '\0';
+            ok = v9x_put_batch_line(file, "", drive);
+        }
+        ok = ok && v9x_put_batch_line(file, "CD ", job->directory);
+    }
+    ok = ok && v9x_put_batch_line(file, "", command_line);
+    if (fclose(file) != 0) ok = 0;
+    if (!ok) (void)remove(V9X_DOS_RUNJOB);
+    return ok;
 }
 
 /* Change to the job's working directory (drive-aware), remembering the previous
@@ -221,6 +265,11 @@ int v9x_dos_execute(V9xDos *dos, unsigned long request_id,
         return v9x_send_error(dos, request_id, V9X_STATUS_INVALID_PAYLOAD,
                               "invalid execution request");
     }
+    if ((job.options & V9X_EXEC_OPTION_DETACH) != 0u && !dos->looped) {
+        /* Nothing would start the agent again after the handoff. */
+        return v9x_send_error(dos, request_id, V9X_STATUS_UNSUPPORTED_OPERATION,
+                              "detach needs the agent started by V9XLOOP.BAT");
+    }
 
     /* Acknowledge, then run. The tick echoed here matches the Win9x agent. */
     started = v9x_dos_now_ms();
@@ -228,8 +277,20 @@ int v9x_dos_execute(V9xDos *dos, unsigned long request_id,
     if (!v9x_send_frame(dos, V9X_MSG_EXEC_ACCEPTED, request_id,
                         dos->response, 4ul)) return 0;
 
+    if ((job.options & V9X_EXEC_OPTION_DETACH) != 0u) {
+        if (v9x_write_runjob(&job)) {
+            exit_code = 0ul;
+            flags = V9X_EXEC_FLAG_DETACHED;
+            dos->handoff = 1;
+        } else {
+            result = V9X_EXEC_RESULT_CREATE_FAILED;
+            native_error = (unsigned long)errno;
+        }
+        goto complete_job;
+    }
+
     (void)remove(V9X_DOS_EXEC_OUT);
-    if (!v9x_build_command_line(&job, command_line, sizeof(command_line))) {
+    if (!v9x_build_command_line(&job, command_line, sizeof(command_line), 1)) {
         result = V9X_EXEC_RESULT_CREATE_FAILED;
         native_error = (unsigned long)EINVAL;
     } else if (!v9x_pushd(job.directory, saved_dir, sizeof(saved_dir))) {
@@ -253,6 +314,7 @@ int v9x_dos_execute(V9xDos *dos, unsigned long request_id,
     }
     (void)remove(V9X_DOS_EXEC_OUT);
 
+complete_job:
     elapsed = v9x_dos_now_ms() - started;
     v9x_write_u32(complete, result);
     v9x_write_u32(complete + 4, exit_code);

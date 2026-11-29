@@ -342,6 +342,15 @@ A fully annotated version with sample outputs is in
   (`UNSUPPORTED_OPERATION`).** Its display driver corrupts the screen when a
   DOS VM starts, so this is protection, not a fault. Use `get`/`put`/`stat`/
   `list`/`mkdir` for file work and `exec` only Win32 GUI executables there.
+- **On the DOS agent (0.20.0+), `-Detach` is a handoff: the agent exits so
+  the job runs alone, and is unreachable until the job ends.** Connections
+  are refused meanwhile; that is expected, not a crash. It only works when
+  `V9XLOOP.BAT` started the agent (otherwise exit 23 / `UNSUPPORTED_OPERATION`).
+  The job's screen output is not captured: add `> file` and `get` it after.
+  The DOS memory, port, screen, key and reboot probes have no verb yet.
+  Under 86Box SLiRP, back-to-back one-call `v9xctl` runs against the DOS
+  agent can leave a stray connection holding its only slot (exit 20 from
+  then on); see `docs/issues/2026-11-29-dos-agent-stray-connection-wedges.md`.
 - **`wait-desktop` timing out (44) while `ping` still succeeds means nobody has
   logged on, not that the agent died.** `RunServices` starts the agent before
   the logon dialog, so on a guest that prompts at boot everything except

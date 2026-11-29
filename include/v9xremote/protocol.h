@@ -92,6 +92,22 @@
 #define V9X_MSG_EVENT_NOTE_REQUEST  0x00A0u
 #define V9X_MSG_EVENT_NOTE_RESPONSE 0x80A0u
 #define V9X_EVENT_NOTE_MAX 200ul
+/* DOS agent probes (0.20.0+, DOS build only; the Win9x and NT agents answer
+   UNSUPPORTED_OPERATION). 0x00B0-0x00BF is reserved for them. */
+#define V9X_MSG_MEM_READ_REQUEST    0x00B0u
+#define V9X_MSG_MEM_READ_RESPONSE   0x80B0u
+#define V9X_MSG_MEM_WRITE_REQUEST   0x00B1u
+#define V9X_MSG_MEM_WRITE_RESPONSE  0x80B1u
+#define V9X_MSG_IO_IN_REQUEST       0x00B2u
+#define V9X_MSG_IO_IN_RESPONSE      0x80B2u
+#define V9X_MSG_IO_OUT_REQUEST      0x00B3u
+#define V9X_MSG_IO_OUT_RESPONSE     0x80B3u
+#define V9X_MSG_SCREEN_REQUEST      0x00B4u
+#define V9X_MSG_SCREEN_RESPONSE     0x80B4u
+#define V9X_MSG_KEYS_REQUEST        0x00B5u
+#define V9X_MSG_KEYS_RESPONSE       0x80B5u
+#define V9X_MSG_REBOOT_DOS_REQUEST  0x00B6u
+#define V9X_MSG_REBOOT_DOS_RESPONSE 0x80B6u
 #define V9X_MSG_INFO_REQUEST   0x0030u
 #define V9X_MSG_INFO_RESPONSE  0x8030u
 #define V9X_MSG_REBOOT_REQUEST   0x0040u
@@ -172,6 +188,11 @@
 #define V9X_CAP_DISPLAY        0x08000000ul
 #define V9X_CAP_INPUT_TARGET   0x10000000ul
 #define V9X_CAP_PROCESS_WAIT   0x20000000ul
+/* DOS agent probes (0.20.0+, DOS build only): memory and port read/write;
+   text screen, BIOS keyboard buffer and reboot. These are the last two bits
+   of the capability word: a further capability needs a second word. */
+#define V9X_CAP_DOS_HW_ACCESS  0x40000000ul
+#define V9X_CAP_DOS_CONSOLE    0x80000000ul
 #define V9X_INFO_FLAG_EXTENDED 0x00000001ul
 #define V9X_CAPABILITIES (V9X_CAP_INFO | V9X_CAP_PING | \
                           V9X_CAP_EXEC_DIRECT | V9X_CAP_EXEC_SHELL | \

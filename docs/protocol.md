@@ -446,6 +446,37 @@ reset / update requested, remote-help state changes) and keeps the
 remote-help chat in `C:\V9XREMOTE\CHAT.LOG`, reloaded at start. Both
 rotate to `.OLD` at 64 KiB. Read either with `FILE_READ_TEXT`.
 
+## DOS agent probes (0.20.0+)
+
+DOS build only; Windows agents answer `UNSUPPORTED_OPERATION`. Message types
+`0x00B0`-`0x00BF` are reserved for them. They take the last two capability
+bits, so a further capability needs a second capability word:
+
+- `V9X_CAP_DOS_HW_ACCESS` (`0x40000000`): memory and port read/write.
+- `V9X_CAP_DOS_CONSOLE` (`0x80000000`): screen, keys, reboot.
+
+Addresses are linear: the first megabyte plus the HMA (`0x100000`-`0x10FFEF`).
+A range may not cross `0x100000`. Errors are `INVALID_PAYLOAD`.
+
+| Request | Payload | Response |
+|---------|---------|----------|
+| `MEM_READ` `0x00B0` | address u32, count u32 (1-32768) | `0x80B0`: the bytes |
+| `MEM_WRITE` `0x00B1` | address u32, then the bytes (1 or more) | `0x80B1`: count written u32 |
+| `IO_IN` `0x00B2` | port u16, width u8 (1 or 2), count u16 (1-4096) | `0x80B2`: count values of width bytes, one port read count times |
+| `IO_OUT` `0x00B3` | port u16, width u8, count u16, then count values | `0x80B3`: count written u32 |
+| `SCREEN` `0x00B4` | empty | `0x80B4`: mode u8, columns u8, rows u8, cursor column u8, cursor row u8, page u8, then columns x rows character/attribute pairs from the active text page |
+| `KEYS` `0x00B5` | u16 words (scan code high, character low), 1 or more | `0x80B5`: count added u32; stops when the BIOS buffer fills |
+| `REBOOT_DOS` `0x00B6` | u8: 0 cold, 1 warm | `0x80B6`: empty, sent before the restart; `INTERNAL_ERROR` if the restart program cannot be written |
+
+After a `REBOOT_DOS` response the agent closes the connection and restarts the
+machine. The screen reply assumes 25 rows when the BIOS does not keep the row
+count (the XT BIOS) and reads text memory even in a graphics mode.
+
+Detached exec on DOS (`EXEC_DETACH`, advertised only when `V9XLOOP.BAT`
+started the agent) is a handoff: the agent replies with `DETACHED`, closes
+the connection and exits so the job runs alone; it is back once the job
+ends. See [dos-agent.md](dos-agent.md).
+
 ## HTTP download
 
 `DOWNLOAD_REQUEST` (`0x0027`, capability `V9X_CAP_HTTP_DOWNLOAD` `0x1000`) carries
