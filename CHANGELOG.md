@@ -2,6 +2,25 @@
 
 All notable changes to the V9x Remote Agent. Dates are in YYYY-MM-DD.
 
+## 0.20.1 (2026-11-29)
+
+### Added
+- Releases include the DOS agent: `v9xremote-dos-<version>.zip` (the
+  `build\dos-install` files: `V9XAGNT.EXE`, `DOS4GW.EXE`, `V9XLOOP.BAT`,
+  `INSTALL.BAT`, config and README) next to the Windows artifacts, with its
+  digest in `SHA256SUMS`. `make-release.ps1 -SkipDos` leaves it out.
+- `scripts\build-watt32.ps1` fetches Watt-32 at a pinned upstream commit
+  (`9dab1c2`, which has the gvanem/Watt-32#133 fix) and builds the DOS/4GW
+  library into `build\watt32`. `make-release.ps1` runs it when no Watt-32
+  tree is configured, and the release and CI workflows install NASM and use
+  it; CI now builds the DOS agent on every push.
+
+### Fixed
+- DOS agent: a stray 86Box SLiRP connection after a short call no longer
+  wedges the agent's only client slot. The hang was in the older Watt-32;
+  built against the pinned upstream commit the agent answered 12 of 12
+  back-to-back one-call `v9xctl` runs and closed the stray at once.
+
 ## 0.20.0 (2026-11-29)
 
 ### Added

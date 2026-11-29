@@ -344,8 +344,8 @@ isolated development network. Details in [SECURITY.md](SECURITY.md).
 Working notes, newest first:
 
 - [docs/issues/2026-11-29-dos-agent-stray-connection-wedges.md](docs/issues/2026-11-29-dos-agent-stray-connection-wedges.md):
-  open; under 86Box SLiRP a stray connection after a short call can hold
-  the DOS agent's only client slot (0.19.0 too)
+  fixed by building against upstream Watt-32 (releases from 0.20.1); an
+  older Watt-32 let a stray SLiRP connection hold the DOS agent's only slot
 - [docs/issues/2026-11-13-ut2004-session-update-and-wait-problems.md](docs/issues/2026-11-13-ut2004-session-update-and-wait-problems.md):
   a hot update to 0.17.0 that left a physical Win98 SE machine with no
   agent until a restart; `-WaitForAgent` overflowing at attempt 32;

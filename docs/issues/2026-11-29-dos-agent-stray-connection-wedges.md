@@ -1,7 +1,19 @@
 # DOS agent: a stray connection after a short-lived call can hold the only client slot
 
-Status: open; seen only in 86Box with SLiRP, on 0.19.0 and 0.20.0 alike; not seen with one long-lived connection
+Status: fixed by building against upstream Watt-32 (commit 9dab1c2, scripts\build-watt32.ps1), which releases do from 0.20.1; the stray connection itself still occurs under SLiRP and is now closed at once
 Date: 2026-11-29
+
+## Resolution (2026-11-29)
+
+Built against upstream Watt-32 at `9dab1c2` instead of the older local tree,
+the same 0.20.0 source answered 7 and then 12 back-to-back one-call `v9xctl`
+runs with no failure. The stray connection still arrived (13 connects for 12
+calls), but the agent logged its connect and disconnect in the same
+millisecond and carried on. The hang was in the older Watt-32's send path.
+Releases from 0.20.1 build Watt-32 from that commit (`make-release.ps1` and
+the release workflow run `scripts\build-watt32.ps1`). A dev tree that points
+`WATT_ROOT` at an older Watt-32 still has the hang; build `build\watt32`
+instead.
 
 ## Symptom
 

@@ -1,13 +1,19 @@
 [CmdletBinding()]
 param(
-    [switch]$SkipTests
+    [switch]$SkipTests,
+    [switch]$SkipDos
 )
 
 # Builds the complete release artifact set into build\release:
 #   v9xremote-<version>.zip   host scripts, MCP server, docs, guest package
 #   V9XREMOTE.ISO             first-install CD image of the guest package
 #   v9x-remote-agent-<version>-win32.zip   self-update package (flat guest files)
-#   SHA256SUMS                digests of the three artifacts
+#   v9xremote-dos-<version>.zip            DOS agent package (build\dos-install)
+#   SHA256SUMS                digests of the four artifacts
+#
+# The DOS agent needs Watt-32: WATT_ROOT/WATT32 or third_party\watt32 if set
+# up, otherwise scripts\build-watt32.ps1 builds the pinned upstream tree
+# into build\watt32 (needs git and NASM). -SkipDos leaves the DOS package out.
 
 $ErrorActionPreference = 'Stop'
 $repoRoot = Split-Path -Parent $PSScriptRoot
@@ -33,6 +39,25 @@ if (-not $SkipTests) {
         } else {
             Write-Warning 'Python was not found; skipping MCP server tests.'
         }
+    }
+}
+
+if (-not $SkipDos) {
+    $haveWatt = $env:WATT_ROOT -or $env:WATT32 -or
+        (Test-Path -LiteralPath (Join-Path $repoRoot 'third_party\watt32'))
+    if (-not $haveWatt) {
+        $wattRoot = & (Join-Path $PSScriptRoot 'build-watt32.ps1') | Select-Object -Last 1
+        $env:WATT_ROOT = $wattRoot
+    }
+    # Start clean: anything left in build\dos-install would ship in the zip.
+    $dosInstall = Join-Path $repoRoot 'build\dos-install'
+    if (Test-Path -LiteralPath $dosInstall) { Remove-Item -LiteralPath $dosInstall -Recurse -Force -Confirm:$false }
+    & (Join-Path $PSScriptRoot 'build-guest-dos.ps1') -BuildId "v$version" | Out-Host
+    if ($LASTEXITCODE -ne 0 -and $null -ne $LASTEXITCODE) { throw 'DOS agent build failed.' }
+    # build-guest-dos.ps1 only warns when DOS4GW.EXE is missing; a release
+    # package without the extender would not run.
+    if (-not (Test-Path -LiteralPath (Join-Path $repoRoot 'build\dos-install\DOS4GW.EXE'))) {
+        throw 'build\dos-install has no DOS4GW.EXE (expected in the Open Watcom binw folder).'
     }
 }
 
@@ -79,8 +104,20 @@ $updatePath = Join-Path $releaseRoot $updateName
 if (Test-Path -LiteralPath $updatePath) { Remove-Item -LiteralPath $updatePath -Force -Confirm:$false }
 Compress-Archive -Path (Join-Path $repoRoot 'build\install\*') -DestinationPath $updatePath
 
+# The DOS package: build\dos-install's files at the root of the zip, ready to
+# copy to a floppy or shared folder and run INSTALL.BAT.
+$artifacts = @("$stageName.zip", 'V9XREMOTE.ISO', $updateName)
+$dosPath = $null
+if (-not $SkipDos) {
+    $dosName = "v9xremote-dos-$version.zip"
+    $dosPath = Join-Path $releaseRoot $dosName
+    if (Test-Path -LiteralPath $dosPath) { Remove-Item -LiteralPath $dosPath -Force -Confirm:$false }
+    Compress-Archive -Path (Join-Path $repoRoot 'build\dos-install\*') -DestinationPath $dosPath
+    $artifacts += $dosName
+}
+
 $sums = @()
-foreach ($artifact in @("$stageName.zip", 'V9XREMOTE.ISO', $updateName)) {
+foreach ($artifact in $artifacts) {
     $hash = (Get-FileHash -Algorithm SHA256 -LiteralPath (Join-Path $releaseRoot $artifact)).Hash.ToLowerInvariant()
     $sums += "{0} *{1}" -f $hash, $artifact
 }
@@ -91,5 +128,6 @@ Set-Content -LiteralPath (Join-Path $releaseRoot 'SHA256SUMS') -Encoding Ascii -
     Zip = $zipPath
     Iso = (Join-Path $releaseRoot 'V9XREMOTE.ISO')
     Update = $updatePath
+    Dos = $dosPath
     Sums = (Join-Path $releaseRoot 'SHA256SUMS')
 }

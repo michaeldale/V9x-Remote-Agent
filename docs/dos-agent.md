@@ -79,7 +79,11 @@ There is no `v9xctl` verb or MCP tool for the probes yet.
 Watt-32 note: with the fast packet receiver under DOS/4GW, `_eth_init()`
 clears the Tx buffer with `sizeof(link_Packet)` (1,570 bytes) where 1,524 are
 allocated, overwriting the next DOS memory block, after which `system()` fails
-with `ENOMEM`. Build Watt-32 with the one-line fix from gvanem/Watt-32#133.
+with `ENOMEM`. Upstream fixed it (gvanem/Watt-32#133, commit `9dab1c2`), and
+`scripts\build-watt32.ps1` builds that commit. Older Watt-32 trees also hang the
+agent inside `send()` when a stray SLiRP connection arrives (see
+[the issue](issues/2026-11-29-dos-agent-stray-connection-wedges.md)); the pinned
+upstream build does not.
 
 Install ID (0.8.0+): on first start the agent generates an `install_id`
 and appends it to `C:\V9XREMOT\AGENT.INI` (logged as `install-id-created`).
@@ -116,13 +120,26 @@ the destination's own directory (the Win9x `.PART` / `.V9X.BAK` suffixes are not
 ## Build
 
 Requires Open Watcom (`WATCOM` env or `C:\WATCOM`) and Watt-32 (`WATT_ROOT` or
-`WATT32` env, or vendored at `third_party\watt32`). Watt-32 must be built with
-its BSD-socket API and provide a 32-bit flat Watcom import library
-(`lib\wattcpwf.lib`).
+`WATT32` env, vendored at `third_party\watt32`, or built into `build\watt32`).
+Watt-32 must be built with its BSD-socket API and provide a 32-bit flat Watcom
+import library (`lib\wattcpwf.lib`).
+
+`scripts\build-watt32.ps1` fetches Watt-32 at the upstream commit it pins and
+builds that library into `build\watt32` (skipped when it is already there for
+that commit). It needs git and NASM (`choco install nasm` or
+`winget install NASM.NASM`), which Watt-32 uses for its packet-driver stub.
 
 ```powershell
+.\scripts\build-watt32.ps1                      # once; prints build\watt32
+$env:WATT_ROOT = "$PWD\build\watt32"
 .\scripts\build-guest-dos.ps1 -BuildId dev-dos-001
 ```
+
+Releases (0.20.1+): `make-release.ps1` builds the DOS agent too and adds
+`v9xremote-dos-<version>.zip` (the `build\dos-install` files, ready for a floppy
+or shared folder) to `build\release` and `SHA256SUMS`. With no `WATT_ROOT`,
+`WATT32` or `third_party\watt32` it runs `build-watt32.ps1` first, which is what
+the release workflow does. `-SkipDos` leaves it out.
 
 This compiles `src\common\*` + `src\guest-dos\*` with `wcc386 -bt=dos -mf`, links
 with `wlink system dos4g` against Watt-32, and assembles `build\dos-install\`

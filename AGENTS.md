@@ -348,9 +348,10 @@ A fully annotated version with sample outputs is in
   `V9XLOOP.BAT` started the agent (otherwise exit 23 / `UNSUPPORTED_OPERATION`).
   The job's screen output is not captured: add `> file` and `get` it after.
   The DOS memory, port, screen, key and reboot probes have no verb yet.
-  Under 86Box SLiRP, back-to-back one-call `v9xctl` runs against the DOS
-  agent can leave a stray connection holding its only slot (exit 20 from
-  then on); see `docs/issues/2026-11-29-dos-agent-stray-connection-wedges.md`.
+  A DOS agent built against an older Watt-32 can be wedged by a stray 86Box
+  SLiRP connection (exit 20 from then on); 0.20.1+ release builds use the
+  pinned upstream Watt-32 and are not affected. See
+  `docs/issues/2026-11-29-dos-agent-stray-connection-wedges.md`.
 - **`wait-desktop` timing out (44) while `ping` still succeeds means nobody has
   logged on, not that the agent died.** `RunServices` starts the agent before
   the logon dialog, so on a guest that prompts at boot everything except

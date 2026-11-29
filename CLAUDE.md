@@ -13,7 +13,8 @@ Windows 9x guest (verbs, exit codes, conventions, the golden loop).
 .\scripts\v9xctl.ps1 <verb> ...                 # drive the guest (see AGENTS.md)
 .\scripts\set-autologon.ps1 -Dismiss            # Win9x autologon; clear a logon dialog
 .\scripts\capture-emulator-window.ps1 <vm> -OutFile shot.png   # host-side window grab
-.\scripts\make-release.ps1                      # build\release: zip + ISO + SHA256SUMS
+.\scripts\make-release.ps1                      # build\release: zips + ISO + SHA256SUMS
+.\scripts\build-watt32.ps1                      # pinned upstream Watt-32 -> build\watt32 (needs NASM)
 .\scripts\publish-github.ps1 -Message "..." -Tag  # sanitized snapshot -> public repo
 ```
 
@@ -77,7 +78,9 @@ commit per release. Publish only when explicitly asked.
   with every `CHANGELOG.md` section newer than the previous `v*` tag as its
   body (the public repo skips versions) and the `build\release` artifacts
   attached (`v9xremote-<version>.zip`, `V9XREMOTE.ISO`, the self-update
-  package `v9x-remote-agent-<version>-win32.zip` (0.12.0+) and `SHA256SUMS`).
+  package `v9x-remote-agent-<version>-win32.zip` (0.12.0+), the DOS agent
+  package `v9xremote-dos-<version>.zip` (0.20.1+; CI installs NASM and builds
+  Watt-32 at the commit pinned in `scripts\build-watt32.ps1`) and `SHA256SUMS`).
   A manual `gh release create` races that workflow and makes it
   fail with "a release with the same tag name already exists", which is exactly
   what happened on 0.6.2. Push the tag, then watch

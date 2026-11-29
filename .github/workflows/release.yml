@@ -20,6 +20,14 @@ jobs:
         with:
           version: "2.0"
 
+      # Watt-32 (built by make-release.ps1 for the DOS agent) assembles its
+      # packet-driver stub with NASM.
+      - name: Install NASM
+        shell: powershell
+        run: |
+          choco install nasm --no-progress -y
+          if ($LASTEXITCODE -ne 0) { exit 1 }
+
       - name: Build release artifacts
         shell: powershell
         run: .\scripts\make-release.ps1
@@ -75,12 +83,15 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          $zip = Get-ChildItem build\release\v9xremote-*.zip | Select-Object -First 1
+          $zip = Get-ChildItem build\release\v9xremote-*.zip |
+            Where-Object Name -notlike 'v9xremote-dos-*' | Select-Object -First 1
           # The self-update package. Its SIGNED.TXT is added afterwards from
           # the developer's PC (scripts\sign-release.ps1): the signing key
           # never comes near CI.
           $update = Get-ChildItem build\release\v9x-remote-agent-*-win32.zip | Select-Object -First 1
-          $assets = @($zip.FullName, 'build\release\V9XREMOTE.ISO', $update.FullName, 'build\release\SHA256SUMS')
+          $dos = Get-ChildItem build\release\v9xremote-dos-*.zip | Select-Object -First 1
+          if ($null -eq $dos) { throw 'The DOS agent package is missing from build\release.' }
+          $assets = @($zip.FullName, 'build\release\V9XREMOTE.ISO', $update.FullName, $dos.FullName, 'build\release\SHA256SUMS')
           # Re-running this job must not fail just because the release exists,
           # which is what a rerun after any later-step failure would hit. Only
           # the assets are replaced; an existing title and body are left alone

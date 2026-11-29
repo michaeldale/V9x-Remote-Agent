@@ -27,6 +27,18 @@ jobs:
         shell: powershell
         run: .\scripts\make-install-media.ps1 -Validate
 
+      - name: Install NASM (Watt-32 packet-driver stub)
+        shell: powershell
+        run: |
+          choco install nasm --no-progress -y
+          if ($LASTEXITCODE -ne 0) { exit 1 }
+
+      - name: Build Watt-32 and the DOS agent
+        shell: powershell
+        run: |
+          $env:WATT_ROOT = .\scripts\build-watt32.ps1 | Select-Object -Last 1
+          .\scripts\build-guest-dos.ps1 -BuildId ci-dos-${{ github.run_number }}
+
       - name: MCP server tests
         shell: powershell
         run: python -m unittest discover -s mcp -p "test_*.py" -v

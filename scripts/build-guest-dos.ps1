@@ -39,8 +39,12 @@ if (-not $wattRoot) { $wattRoot = $env:WATT32 }
 if (-not $wattRoot -and (Test-Path -LiteralPath (Join-Path $repoRoot 'third_party\watt32'))) {
     $wattRoot = Join-Path $repoRoot 'third_party\watt32'
 }
+# scripts\build-watt32.ps1 builds a pinned upstream tree here.
+if (-not $wattRoot -and (Test-Path -LiteralPath (Join-Path $repoRoot 'build\watt32\lib\wattcpwf.lib'))) {
+    $wattRoot = Join-Path $repoRoot 'build\watt32'
+}
 if (-not $wattRoot) {
-    throw "Watt-32 was not found. Set WATT_ROOT (or WATT32) to your Watt-32 tree, or vendor it at third_party\watt32."
+    throw "Watt-32 was not found. Set WATT_ROOT (or WATT32) to your Watt-32 tree, vendor it at third_party\watt32, or run scripts\build-watt32.ps1."
 }
 $wattInc = Join-Path $wattRoot 'inc'
 # 32-bit flat (DOS/4GW) Watcom import library; name can vary by Watt-32 build.
