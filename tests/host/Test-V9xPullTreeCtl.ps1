@@ -13,7 +13,8 @@ $portProbe.Stop()
 
 # A guest tree: C:\GRAB holds A.BMP, B.TXT and SUB\C.BMP. pull-tree with
 # -Filter *.BMP must list both directories and fetch only the two BMPs, all
-# over the one connection.
+# over the one connection. SUB's real name is not ASCII, so it is reached by
+# its 8.3 name and keeps the real one locally.
 $server = Start-Job -ArgumentList $port, $protocolScript -ScriptBlock {
     param($Port, $ProtocolScript)
     $ErrorActionPreference = 'Stop'
@@ -22,10 +23,13 @@ $server = Start-Job -ArgumentList $port, $protocolScript -ScriptBlock {
         'C:\GRAB\A.BMP'     = [byte[]](1..40000 | ForEach-Object { [byte]($_ % 251) })
         'C:\GRAB\B.TXT'     = [Text.Encoding]::ASCII.GetBytes("not wanted`r`n")
         'C:\GRAB\SUB\C.BMP' = [byte[]](1..100 | ForEach-Object { [byte]($_ * 3 % 256) })
+        'C:\ODD\Z.BMP'     = [byte[]](1, 2, 3)
     }
     $listings = @{
-        'C:\GRAB'     = @(@('A.BMP', 0x20, 40000), @('B.TXT', 0x20, 12), @('SUB', 0x10, 0))
+        'C:\GRAB'     = @(@('A.BMP', 0x20, 40000), @('B.TXT', 0x20, 12), @('SUB', 0x10, 0, "S$([char]0xDC)B"))
         'C:\GRAB\SUB' = @(, @('C.BMP', 0x20, 100))
+        # Windows 98 keeps the accent in the 8.3 name: only listed, not fetched.
+        'C:\ODD'      = @(@('A.BMP', 0x20, 1, "$([char]0xDC).BMP", "$([char]0xDC).BMP"), @('Z.BMP', 0x20, 3))
     }
     function Send-Frame($Stream, [uint16]$Type, [uint32]$RequestId, [byte[]]$Payload) {
         $frame = New-V9xFrameBytes -Type $Type -RequestId $RequestId -Payload $Payload
@@ -36,6 +40,7 @@ $server = Start-Job -ArgumentList $port, $protocolScript -ScriptBlock {
     $read = @()
     try {
         $listener.Start()
+        foreach ($round in 1, 2) {
         $client = $listener.AcceptTcpClient()
         try {
             $stream = $client.GetStream()
@@ -52,18 +57,24 @@ $server = Start-Job -ArgumentList $port, $protocolScript -ScriptBlock {
             Send-Frame $stream 0x8001 $hello.RequestId $payload.ToArray()
             while ($true) {
                 try { $request = Read-V9xFrame -Stream $stream } catch { break }
-                $offset = 0
+                $offset = if ($request.Type -eq 0x002B) { 4 } else { 0 }
                 $path = Read-V9xString -Bytes $request.Payload -Offset ([ref]$offset)
-                if ($request.Type -eq 0x0021) {
+                if ($request.Type -eq 0x002B) {
                     $listed += $path
                     $body = [Collections.Generic.List[byte]]::new()
                     $body.AddRange([BitConverter]::GetBytes([uint32]$listings[$path].Count))
+                    $body.AddRange([BitConverter]::GetBytes([uint32]0))
                     foreach ($entry in $listings[$path]) {
                         $body.AddRange([BitConverter]::GetBytes([uint32]$entry[1]))
                         $body.AddRange([BitConverter]::GetBytes([uint32]$entry[2]))
-                        Add-V9xString -Bytes $body -Value $entry[0]
+                        $long = [Text.Encoding]::GetEncoding(1252).GetBytes($(if ($entry.Count -gt 3) { $entry[3] } else { $entry[0] }))
+                        $body.AddRange([BitConverter]::GetBytes([uint16]$long.Length))
+                        $body.AddRange([byte[]]$long)
+                        $short = [Text.Encoding]::GetEncoding(1252).GetBytes($(if ($entry.Count -gt 4) { $entry[4] } else { $entry[0] }))
+                        $body.AddRange([BitConverter]::GetBytes([uint16]$short.Length))
+                        $body.AddRange([byte[]]$short)
                     }
-                    Send-Frame $stream 0x8021 $request.RequestId $body.ToArray()
+                    Send-Frame $stream 0x802B $request.RequestId $body.ToArray()
                 } elseif ($request.Type -eq 0x0026) {
                     $read += $path
                     [byte[]]$data = $files[$path]
@@ -80,8 +91,9 @@ $server = Start-Job -ArgumentList $port, $protocolScript -ScriptBlock {
                 }
             }
         } finally { $client.Dispose() }
-        if (($listed -join '|') -ne 'C:\GRAB|C:\GRAB\SUB') { throw "Listed: $($listed -join '|')" }
-        if (($read -join '|') -ne 'C:\GRAB\A.BMP|C:\GRAB\SUB\C.BMP') { throw "Read: $($read -join '|')" }
+        }
+        if (($listed -join '|') -ne 'C:\GRAB|C:\GRAB\SUB|C:\ODD') { throw "Listed: $($listed -join '|')" }
+        if (($read -join '|') -ne 'C:\GRAB\A.BMP|C:\GRAB\SUB\C.BMP|C:\ODD\Z.BMP') { throw "Read: $($read -join '|')" }
         'SERVER_PASS'
     } finally { $listener.Stop() }
 }
@@ -104,9 +116,19 @@ try {
         throw "Unexpected pull-tree result: $($output -join ' ')"
     }
     if ((Get-Item -LiteralPath (Join-Path $destination 'A.BMP')).Length -ne 40000 -or
-        (Get-Item -LiteralPath (Join-Path $destination 'SUB\C.BMP')).Length -ne 100 -or
+        (Get-Item -LiteralPath (Join-Path $destination "S$([char]0xDC)B\C.BMP")).Length -ne 100 -or
         (Test-Path -LiteralPath (Join-Path $destination 'B.TXT'))) {
         throw 'pull-tree wrote the wrong local files.'
+    }
+    $ErrorActionPreference = 'Continue'
+    $output = @(& powershell.exe -NoProfile -ExecutionPolicy Bypass -File $clientScript `
+        pull-tree -Source 'C:\ODD' -Destination (Join-Path $testRoot 'odd') `
+        -Host 127.0.0.1 -Port $port -Json 2>&1)
+    $exit = $LASTEXITCODE
+    $ErrorActionPreference = $savedErrorAction
+    $result = ($output | Where-Object { "$_".StartsWith('{') } | Select-Object -Last 1) | ConvertFrom-Json
+    if ($exit -ne 40 -or $result.Success -or $result.Files -ne 1 -or @($result.Skipped).Count -ne 1) {
+        throw "Unreachable name: exit $exit, $($output -join ' ')"
     }
     if (-not (Wait-Job -Job $server -Timeout 10)) { throw 'pull-tree fixture did not finish.' }
     $serverOutput = @(Receive-Job -Job $server -ErrorAction Stop)

@@ -216,6 +216,7 @@ void v9x_note_command(V9xConnection *conn, unsigned short type)
 void v9x_activity_tick(V9xAgentState *state)
 {
     long age;
+    v9x_detached_reap(state);
     if (!v9x_flag_read(&state->developer_active)) return;
     age = v9x_last_command_age(state);
     if (age < V9X_IDLE_SECONDS || v9x_flag_read(&state->active_connections) != 0l) return;

@@ -46,6 +46,14 @@
 #define V9X_MSG_FILE_HASH_RESPONSE   0x8029u
 #define V9X_MSG_FILE_READ_TEXT_REQUEST  0x002Au
 #define V9X_MSG_FILE_READ_TEXT_RESPONSE 0x802Au
+/* FILE_FIND and FILE_RENAME (0.21.0+). The capability word is full, so hosts
+   send them and take UNSUPPORTED_OPERATION as "agent too old". */
+#define V9X_MSG_FILE_FIND_REQUEST    0x002Bu
+#define V9X_MSG_FILE_FIND_RESPONSE   0x802Bu
+#define V9X_FIND_MORE        0x00000001ul  /* ask again with a larger skip */
+#define V9X_MSG_FILE_RENAME_REQUEST  0x002Cu
+#define V9X_MSG_FILE_RENAME_RESPONSE 0x802Cu
+#define V9X_RENAME_REPLACE   0x00000001ul  /* an existing file may be replaced */
 #define V9X_DELETE_RECURSIVE 0x00000001ul
 #define V9X_DELETE_FORCE     0x00000002ul  /* clear read-only/hidden/system first */
 /* Processes (V9X_CAP_PROCESS) and registry (V9X_CAP_REGISTRY), 0.13.0+. */
@@ -55,6 +63,12 @@
 #define V9X_MSG_PROCESS_KILL_RESPONSE 0x8081u
 #define V9X_MSG_PROCESS_WAIT_REQUEST 0x0082u
 #define V9X_MSG_PROCESS_WAIT_RESPONSE 0x8082u
+/* Exit code of a detached EXEC child (0.21.0+, detected like FILE_FIND). */
+#define V9X_MSG_PROCESS_EXIT_REQUEST  0x0083u
+#define V9X_MSG_PROCESS_EXIT_RESPONSE 0x8083u
+#define V9X_EXIT_UNKNOWN 0ul  /* not a detached child this agent remembers */
+#define V9X_EXIT_RUNNING 1ul
+#define V9X_EXIT_EXITED  2ul
 #define V9X_PROCESS_AGENT_JOB 0x00000001ul  /* started by an EXEC request */
 #define V9X_PROCESS_AGENT     0x00000002ul  /* the agent itself */
 /* Top-level windows (V9X_CAP_WINDOWS, 0.13.0+). */

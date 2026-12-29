@@ -94,6 +94,12 @@ MSG_FILE_HASH = 0x0029
 MSG_FILE_HASH_RESPONSE = 0x8029
 MSG_FILE_READ_TEXT = 0x002A
 MSG_FILE_READ_TEXT_RESPONSE = 0x802A
+# Agent 0.21.0+. No capability bit (the word is full): an older agent answers
+# UNSUPPORTED_OPERATION, which new_request() turns into None.
+MSG_FILE_FIND, MSG_FILE_FIND_RESPONSE = 0x002B, 0x802B
+MSG_FILE_RENAME, MSG_FILE_RENAME_RESPONSE = 0x002C, 0x802C
+MSG_PROCESS_EXIT, MSG_PROCESS_EXIT_RESPONSE = 0x0083, 0x8083
+STATUS_UNSUPPORTED_OPERATION = 3
 MSG_PROCESS_LIST = 0x0080
 MSG_PROCESS_LIST_RESPONSE = 0x8080
 MSG_PROCESS_KILL = 0x0081
@@ -1316,6 +1322,57 @@ class V9xClient:
         _, _, _, answer = self.expect((response_type,))
         return answer
 
+    def new_request(self, msg_type, payload, response_type):
+        """A 0.21.0+ request, or None when the agent lacks it. A released
+        build id says so without a round trip."""
+        released = re.match(r"^v(\d+)\.(\d+)\.(\d+)$", self.hello["build_id"])
+        if released and tuple(int(part) for part in released.groups()) < (0, 21, 0):
+            return None
+        self.next_id()
+        self.send(msg_type, payload)
+        try:
+            _, _, _, answer = self.expect((response_type,))
+        except V9xGuestError as error:
+            if error.status != STATUS_UNSUPPORTED_OPERATION:
+                raise
+            return None
+        return answer
+
+    def rename(self, guest_path, new_path, replace=False):
+        source = guest_path.replace("/", "\\").rstrip("\\")
+        target = new_path.replace("/", "\\").rstrip("\\")
+        full = r"^[A-Za-z]:\\."
+        if (not re.match(full, source) or re.search(r"[*?]", source + target) or
+                (not re.match(full, target) and (not target or re.search(r"[\\:]", target)))):
+            raise V9xError("rename needs a full guest path and a full new path or bare new name, without wildcards")
+        if "\\" not in target:
+            target = source[:source.rindex("\\") + 1] + target
+        answer = self.new_request(MSG_FILE_RENAME, struct.pack("<I", int(replace)) +
+                                  encode_string(source) + encode_string(target),
+                                  MSG_FILE_RENAME_RESPONSE)
+        if answer is None:
+            raise V9xError("agent build '%s' cannot rename (needs agent 0.21.0+ on Windows)"
+                           % self.hello["build_id"])
+        if len(answer) != 4:
+            raise V9xError("invalid FILE_RENAME_RESPONSE")
+        return {"path": source, "new_path": target, "replaced": bool(struct.unpack("<I", answer)[0])}
+
+    def detached_exit_code(self, pid):
+        """Exit code of a detached program that has ended; None when the
+        agent does not know it (before 0.21.0, or not its child)."""
+        if not pid:
+            return None
+        try:
+            answer = self.new_request(MSG_PROCESS_EXIT, struct.pack("<I", pid), MSG_PROCESS_EXIT_RESPONSE)
+        except (OSError, V9xError):
+            return None  # the wait itself succeeded; only the code is lost
+        if answer is None:
+            return None
+        if len(answer) != 8:
+            raise V9xError("invalid PROCESS_EXIT_RESPONSE")
+        state, code = struct.unpack("<Ii", answer)
+        return code if state == 2 else None
+
     def delete(self, guest_path, recursive=False, force=False):
         flags = (DELETE_RECURSIVE if recursive else 0) | (DELETE_FORCE if force else 0)
         answer = self.tool_request(CAP_FILE_TOOLS, "delete (agent 0.13.0+)", MSG_FILE_DELETE,
@@ -1669,8 +1726,51 @@ class V9xClient:
                 a["refresh_hz"] > 1 and b["refresh_hz"] > 1 and a["refresh_hz"] != b["refresh_hz"])
         return {"current_mode": modes[0], "saved_mode": modes[1], "mode_differs": different, "restored": bool(flags & 4)}
 
-    def list_dir(self, guest_path):
+    def list_dir(self, guest_path, pattern=""):
+        """Entries of a directory of any size, optionally only those matching
+        a wildcard. Agents before 0.21.0 list at most 16 KiB of ASCII names."""
         self.require(CAP_FILE_READ, "file")
+        if re.search(r"[\\/:]", pattern):
+            raise V9xError("pattern is a wildcard for names, not a path")
+        entries = []
+        while True:
+            answer = self.new_request(
+                MSG_FILE_FIND, struct.pack("<I", len(entries)) + encode_string(guest_path) +
+                encode_string(pattern), MSG_FILE_FIND_RESPONSE)
+            if answer is None:
+                break
+            page, more = self.parse_find(answer)
+            entries.extend(page)
+            if not more:
+                return entries
+            if not page:
+                raise V9xError("the guest sent an empty page of a longer directory listing")
+        wanted = "*" if pattern in ("", "*.*") else pattern.upper().replace("[", "[[]")
+        return [entry for entry in self.list_dir_old(guest_path)
+                if fnmatch.fnmatchcase(entry["name"].upper(), wanted)]
+
+    @staticmethod
+    def parse_find(payload):
+        if len(payload) < 8:
+            raise V9xError("truncated FILE_FIND_RESPONSE")
+        count, flags = struct.unpack_from("<II", payload, 0)
+        if flags & ~1:
+            raise V9xError("invalid FILE_FIND_RESPONSE flags")
+        offset = 8
+        entries = []
+        for _ in range(count):
+            if offset + 8 > len(payload):
+                raise V9xError("truncated directory entry")
+            attributes, size = struct.unpack_from("<II", payload, offset)
+            name, offset = parse_ansi_string(payload, offset + 8)
+            short, offset = parse_ansi_string(payload, offset)
+            entries.append({"name": name, "size": size, "attributes": attributes,
+                            "is_directory": bool(attributes & 0x10), "short_name": short})
+        if offset != len(payload):
+            raise V9xError("directory listing contains trailing data")
+        return entries, bool(flags & 1)
+
+    def list_dir_old(self, guest_path):
         self.next_id()
         self.send(MSG_FILE_LIST, encode_string(guest_path))
         _, _, _, payload = self.expect((MSG_FILE_LIST_RESPONSE,))
@@ -2113,7 +2213,7 @@ TOOLS = [
                 "timeout_ms": {"type": "integer", "description": "Guest-side timeout in ms (default 60000, max 3600000)"},
                 "show_window": {"type": "boolean", "description": "Show the child's window (console children; GUI-subsystem EXEs manage their own window)"},
                 "detach": {"type": "boolean", "description": "Launch and return immediately without waiting or capturing output. Use for installers and programs that outlive the request. The result's pid (agent 0.14.0+) is what v9x_wait_process and v9x_kill take."},
-                "wait_for_exit": {"type": "boolean", "description": "Launch detached, then return when the process has exited (no 1-hour exec cap, no output captured, exit code unknown). Agent 0.16.0+: a crash ends the wait too, with result \"fault\" and the fault dialog's text in waited_for_exit.fault"},
+                "wait_for_exit": {"type": "boolean", "description": "Launch detached, then return when the process has exited (no 1-hour exec cap, no output captured; exit_code is the program's own on agent 0.21.0+, null on older ones). Agent 0.16.0+: a crash ends the wait too, with result \"fault\" and the fault dialog's text in waited_for_exit.fault"},
                 "dialog_titles": {"type": "array", "items": {"type": "string", "minLength": 1}, "description": "With wait_for_exit: also stop on an application-owned dialog matching any literal title substring (case-insensitive), with result/outcome dialog and text in waited_for_exit.fault. Requires agent 0.16.0+."},
                 "dismiss": {"type": "boolean", "description": "With wait_for_exit: close the fault dialog once read, so the next test starts clean"},
                 "wait_for_file": guest_path_schema("After the run (usually with detach): wait until this guest file exists, then return"),
@@ -2231,6 +2331,20 @@ TOOLS = [
                 "force": {"type": "boolean"},
             },
             "required": ["guest_path"],
+            "additionalProperties": False,
+        },
+    },
+    {
+        "name": "v9x_rename",
+        "description": "Rename or move a guest file or directory, e.g. to park a DLL or marker file and put it back later. new_path is a full guest path or a bare new name in the same folder. An existing destination is refused unless replace=true (files only). Refuses the same protected folders as v9x_delete. Agent 0.21.0+ on Windows.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "guest_path": guest_path_schema("Guest file or directory to rename"),
+                "new_path": {"type": "string", "description": "New full guest path, or just the new name"},
+                "replace": {"type": "boolean", "description": "Replace an existing destination file"},
+            },
+            "required": ["guest_path", "new_path"],
             "additionalProperties": False,
         },
     },
@@ -2368,10 +2482,13 @@ TOOLS = [
     },
     {
         "name": "v9x_list_dir",
-        "description": "List a guest directory (bounded to 16 KiB of entries).",
+        "description": "List a guest directory, optionally only names matching a wildcard (pattern V9X*.DRV). Any size on agent 0.21.0+, with short_name (8.3), which where ASCII reaches a file whose long name is not; older agents fail above 16 KiB of entries (C:\\WINDOWS\\SYSTEM).",
         "inputSchema": {
             "type": "object",
-            "properties": {"guest_path": guest_path_schema("Guest directory to list")},
+            "properties": {
+                "guest_path": guest_path_schema("Guest directory to list"),
+                "pattern": {"type": "string", "description": "Wildcard for the names, e.g. V9X*.*"},
+            },
             "required": ["guest_path"],
             "additionalProperties": False,
         },
@@ -2892,6 +3009,10 @@ class ToolHandler:
                     client.require(CAP_WINDOW_TOOLS, "dialog waits (agent 0.16.0+)")
                 waited = client.wait_process(wait_seconds, result.get("pid") or 0, name)
             result["waited_for_exit"] = waited
+            # EXEC_COMPLETE's 0 was only the launch: report the program's own
+            # exit code, or None when unknown.
+            result["exit_code"] = (None if waited.get("outcome") in ("fault", "dialog")
+                                   else client.detached_exit_code(result.get("pid")))
             if waited.get("outcome") in ("fault", "dialog"):
                 return result
         if args.get("wait_for_file"):
@@ -2988,6 +3109,11 @@ class ToolHandler:
             return self.text(client.delete(args["guest_path"], bool(args.get("recursive")),
                                            bool(args.get("force"))))
 
+    def v9x_rename(self, args):
+        with self.connect() as client:
+            return self.text(client.rename(args["guest_path"], args["new_path"],
+                                           bool(args.get("replace"))))
+
     def v9x_note(self, args):
         with self.connect() as client:
             return self.text(client.note(args["text"]))
@@ -3067,7 +3193,9 @@ class ToolHandler:
             raise V9xError("wait_process needs pid or name")
         with self.connect() as client:
             client.require(CAP_PROCESS, "process list (agent 0.13.0+, Windows 9x/2000)")
-            return self.text(client.wait_process(int(args.get("wait_seconds", 600)), pid, name))
+            waited = client.wait_process(int(args.get("wait_seconds", 600)), pid, name)
+            waited["exit_code"] = client.detached_exit_code(waited["pid"])
+            return self.text(waited)
 
     def v9x_reg_query(self, args):
         with self.connect() as client:
@@ -3083,7 +3211,7 @@ class ToolHandler:
 
     def v9x_list_dir(self, args):
         with self.connect() as client:
-            return self.text(client.list_dir(args["guest_path"]))
+            return self.text(client.list_dir(args["guest_path"], args.get("pattern", "")))
 
     def v9x_mkdir(self, args):
         with self.connect() as client:

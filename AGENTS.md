@@ -29,7 +29,7 @@ Nothing requires clicking inside the emulator.
 | `exec` | `-Application`, `-Arguments`, `-WorkingDirectory`, `-TimeoutSeconds`, `-ExpectedExitCode`, `-ShowWindow`, `-Detach`, `-WaitForExit`, `-WaitForFile [-Match]`/`-WaitForWindow` | Run a Win32 EXE directly, capture stdout/stderr; or detached and wait for it to exit (`-WaitForExit`); then optionally wait for a file, a line in it, or a window. Results carry `Pid` (0.14.0+) |
 | `shell` | `-Command`, `-TimeoutSeconds`, `-Detach` | Run through `COMMAND.COM /C` (`CMD.EXE /C` on Windows 2000; built-ins, batch files) |
 | `stat` | `-Path` | Existence, size, attributes |
-| `list` | `-Path` | Directory listing (bounded to 16 KiB) |
+| `list` | `-Path` (wildcard in the last part) or `-Filter` | Directory listing: `list C:\WINDOWS\SYSTEM\V9X*.*`. Any size, with `ShortName` (0.21.0+); older agents fail above 16 KiB |
 | `mkdir` | `-Path` | Idempotent directory creation |
 | `put` | `-Source`, `-Destination` | Upload one file, CRC32-verified, transactional |
 | `get` | `-Source`, `-Destination` | Download one file, CRC32-verified |
@@ -38,6 +38,7 @@ Nothing requires clicking inside the emulator.
 | `cat` | `-Path`, `-Tail`, `-Match`, `-MaxBytes`, `-Follow`, `-Until` | A guest text file printed inline: last N lines, lines containing text, bounded; `-Follow` streams new lines as they land, `-Until <text>` stops (agent 0.13.0+) |
 | `hash` | `-Path`, optional `-Source` | Size, CRC32, SHA-256 in the guest; with `-Source`, `Matches` against a local file (0.13.0+) |
 | `delete` | `-Path`, `-Recurse`, `-Force` | Delete a file or directory; refuses roots, WINDOWS, SYSTEM, `C:\V9XREMOTE` (0.13.0+) |
+| `rename` | `-Path`, `-Destination` (full path or bare new name), `-Replace` | Rename or move a file or directory: park a DLL or marker file and put it back. Refuses an existing destination without `-Replace`, and what `delete` refuses (0.21.0+; alias `move`) |
 | `ps` | optional `-Name` | Processes; marks the agent and its exec jobs with their request id (0.13.0+) |
 | `kill` | `-Pid` or `-Name`, `-RestoreDisplay` | Terminate a process; refuses the agent and Windows core processes (0.13.0+); optionally wait for exit and restore the saved display mode (0.17.0+) |
 | `reg` | `-Key`, optional `-Set -Name -String\|-Dword` or `-DeleteValue -Name` | Read a key (0.13.0+); change one value with its old value returned/logged and protected-key checks (0.17.0+) |
@@ -155,7 +156,7 @@ or too long (slow), and each extra call costs a connection.
 | a dialog to close | `wait-window -Title <text> -Gone` |
 | a program to write its result file | `exec ... -WaitForFile <path>` or `wait-file -Path <path> [-StableMs 1000]` |
 | a report file to say it is finished (the file exists from the start) | `wait-file -Path <path> -Match "Complete=yes"` |
-| a program (benchmark, installer) to exit | `exec -Application <exe> -WaitForExit`, or `wait-process -Pid <exec's Pid>` / `-Name <image>` |
+| a program (benchmark, installer) to exit | `exec -Application <exe> -WaitForExit` (`ExitCode` is the program's own on 0.21.0+, null when unknown), or `wait-process -Pid <exec's Pid>` / `-Name <image>` |
 | a test program to finish **or crash** | `exec -Application <exe> -WaitForExit -Dismiss` (0.16.0+: exit 50 with the fault text), or `wait-fault -Pid <exec's Pid> -Dismiss` |
 | to know nothing crashed during a run | `wait-fault -WaitSeconds N` (no `-Pid`/`-Name`: any program's fault dialog) |
 | each progress line of a log as it is written | `cat -Path <log> -Follow [-Match <text>] [-Until <text>]` |
@@ -266,7 +267,7 @@ A fully annotated version with sample outputs is in
   `AGENT.INI` made agents before 0.10.0 append a new `install_id` on every
   start.
 - Limits: 2 GiB per file for put and get (agent 0.11.0+, 256 MiB before), 2 GiB for a guest `download` (agent 0.8.1+), 1 MiB captured stdout and stderr each
-  (excess is truncated and flagged), 16 KiB directory listings,
+  (excess is truncated and flagged), 16 KiB directory listings before agent 0.21.0,
   1 hour maximum execution timeout.
 - The guest serves up to four connections and four concurrent executions;
   `ping` and cancel stay responsive during a running execution. Reboot,

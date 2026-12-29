@@ -62,13 +62,15 @@ $server = Start-Job -ArgumentList $port, $protocol -ScriptBlock {
         $c = Hello $listener
         try { Desktop $c.GetStream() 1 3 } finally { $c.Dispose() }
         # Verify the simple positional paths on the wire (aliases included).
-        foreach ($type in @(0x20, 0x21)) {
+        foreach ($type in @(0x20, 0x2B)) {
             $c = Hello $listener 0x63
             try {
                 $s = $c.GetStream(); $r = Read-V9xFrame -Stream $s
-                $off = 0; $path = Read-V9xAnsiString -Bytes $r.Payload -Offset ([ref]$off)
+                $off = if ($type -eq 0x2B) { 4 } else { 0 }  # FILE_FIND: skip, path, pattern
+                $path = Read-V9xAnsiString -Bytes $r.Payload -Offset ([ref]$off)
+                if ($type -eq 0x2B -and (Read-V9xAnsiString -Bytes $r.Payload -Offset ([ref]$off)) -ne '') { throw 'Unexpected list pattern.' }
                 if ($r.Type -ne $type -or $path -ne 'C:\TEST' -or $off -ne $r.Payload.Length) { throw 'Positional path mismatch.' }
-                $p = if ($type -eq 0x20) { [byte[]]::new(16) } else { [byte[]](0, 0, 0, 0) }
+                $p = if ($type -eq 0x20) { [byte[]]::new(16) } else { [byte[]]::new(8) }
                 Reply $s $r ($type -bor 0x8000) $p
             } finally { $c.Dispose() }
         }

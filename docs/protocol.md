@@ -175,6 +175,18 @@ reconnects after transport loss using that remaining budget. Exact-name
 selection resolves a unique PID first; wildcard/multiple-name selection
 retains PROCESS_LIST polling. Process exit alone is not fault detection.
 
+`PROCESS_EXIT_REQUEST` `0x0083` / response `0x8083` (agent 0.21.0+): PID u32
+(nonzero). Response is state u32 (0 unknown, 1 running, 2 exited) and exit
+code u32 (valid for state 2). It covers programs an EXEC request with the
+detach option started, whose `EXEC_COMPLETE` can only carry a nominal 0. The
+agent remembers the last 32 until it restarts, and forgets one when Windows
+reuses its PID. A program still running is given up to a second to end.
+
+The capability word is full, so `FILE_FIND`, `FILE_RENAME` and `PROCESS_EXIT`
+have no bit: hosts send them and treat `UNSUPPORTED_OPERATION` (the DOS agent
+answers it too) as "not available", or skip the attempt when `BuildId` is a
+release (`v<version>`) older than 0.21.0.
+
 ## Discovery (mDNS / DNS-SD)
 
 Separate from the TCP protocol. With `AGENT.INI [agent] discovery=1` the Win9x
@@ -315,7 +327,8 @@ size inside a signed 32-bit file length.
   error. A missing path is a successful response with `exists = 0`.
 - `FILE_LIST_REQUEST` (`0x0021`) carries a directory path. Its response begins
   with a u32 count followed by entries containing attributes, size, and name.
-  The complete listing must fit the agent's bounded 16 KiB listing buffer.
+  The complete listing must fit the agent's bounded 16 KiB listing buffer
+  and hold only ASCII names; `FILE_FIND` (0.21.0+, below) has neither limit.
 - `FILE_MKDIR_REQUEST` (`0x0022`) is idempotent for an existing directory. Its
   response u32 is 1 when created and 0 when already present.
 
@@ -353,6 +366,21 @@ Capability `V9X_CAP_FILE_TOOLS` (`0x00040000`):
   them; single files inside them may be deleted. A recursive delete is not
   transactional: on failure the error detail says whether entries were
   already removed.
+- `FILE_FIND_REQUEST` (`0x002B`, agent 0.21.0+): u32 skip, directory path,
+  name pattern (Windows wildcards, no path; empty = all).
+  `FILE_FIND_RESPONSE` (`0x802B`): u32 count, u32 flags (`0x1` more entries
+  follow), then per entry u32 attributes, u32 size (`0xFFFFFFFF` at 4 GiB or
+  more), name, 8.3 name (empty when Windows keeps none). Names are in the
+  ANSI code page. A page is up to one 64 KiB frame; for the next one, repeat
+  the request with skip = the entries received so far. The guest keeps no
+  state between pages, so a directory that changes meanwhile can repeat or
+  miss an entry. No match is an empty answer; a missing directory an error.
+- `FILE_RENAME_REQUEST` (`0x002C`, agent 0.21.0+): u32 flags (`0x1` replace
+  an existing file), old path, new path. `FILE_RENAME_RESPONSE` (`0x802C`):
+  u32 1 when a file was replaced. Both paths are resolved and refused by
+  `FILE_DELETE`'s rules. An existing destination is `ACCESS_DENIED` (Win32
+  183) without the flag; a directory, or a read-only file, is never replaced.
+  The replaced file waits as `.V9X.BAK` and is put back if the move fails.
 - `FILE_HASH_REQUEST` (`0x0029`): path. `FILE_HASH_RESPONSE` (`0x8029`): u32
   size, u32 CRC32, 32-byte SHA-256.
 - `FILE_READ_TEXT_REQUEST` (`0x002A`): u32 tail (0 = all lines), u32 maximum

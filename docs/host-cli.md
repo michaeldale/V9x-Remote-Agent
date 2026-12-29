@@ -182,6 +182,8 @@ File, process and registry tools (agent 0.13.0+; exit 23 on older agents):
 .\scripts\v9xctl.ps1 cat -Path C:\V9XREMOTE\AGENT.LOG -Tail 40 -Match error
 .\scripts\v9xctl.ps1 hash -Path C:\WINDOWS\SYSTEM\V9X.DRV -Source .\build\V9X.DRV -Json
 .\scripts\v9xctl.ps1 delete -Path C:\V9XREMOTE\JOBS\demo -Recurse -Json
+.\scripts\v9xctl.ps1 rename C:\V9XDIAG\NOWC.TXT -Destination NOWC.OFF -Json
+.\scripts\v9xctl.ps1 list C:\WINDOWS\SYSTEM\V9X*.* -Json
 .\scripts\v9xctl.ps1 ps
 .\scripts\v9xctl.ps1 kill -Name NOTEPAD.EXE -Json
 .\scripts\v9xctl.ps1 reg -Key HKLM\System\CurrentControlSet\Services\Class\Display -Json
@@ -193,6 +195,18 @@ File, process and registry tools (agent 0.13.0+; exit 23 on older agents):
   at most 65512) bounds the answer, and a cut is reported on stderr.
 - `hash` returns `Size`, `Crc32` and `Sha256`; with `-Source <local file>`
   also `LocalSha256` and `Matches`.
+- `rename` (aliases `move`, `mv`, `ren`; agent 0.21.0+) renames or moves a
+  file or directory. `-Destination` is a full guest path, or a bare name to
+  stay in the same folder; it is never "into this directory". An existing
+  file is replaced only with `-Replace`; `Replaced` says whether one was. A
+  directory cannot move to another drive. A file Windows has open (a loaded
+  driver or DLL) fails with exit 40. Protected paths are `delete`'s.
+- `list` takes a wildcard in the last part of the path, or `-Filter`, with
+  Windows' own matching (it also matches 8.3 names). Agents 0.21.0+ list any
+  size and add `ShortName`; use that name in other verbs when `Name` is not
+  ASCII. Windows 98 can keep the accent in the 8.3 name too; such a file can
+  be listed but not fetched, and `pull-tree` reports it under `Skipped` (exit
+  40, everything else fetched). Older agents fail above 16 KiB of entries (exit 40).
 - `delete` removes a file, an empty directory, or with `-Recurse` a tree;
   `-Force` clears read-only/hidden/system attributes. It refuses drive roots,
   the Windows and system directories, `C:\V9XREMOTE` and any folder holding
@@ -277,7 +291,11 @@ Waiting without sleeping:
   stderr) means nothing matched on the first look: it had already finished,
   or the name is wrong. `exec -WaitForExit` launches detached and then waits
   on the child's pid the same way: no 1-hour exec cap, no execution slot
-  held, but no captured output and no exit code. Agents before 0.14.0 do not
+  held, but no captured output. `ExitCode` is the program's own on 0.21.0+
+  agents and null when unknown (older agent, crash); it is checked only
+  against an `-ExpectedExitCode` you give (exit 31), not the default 0. For a
+  DOS program it is whatever Windows reports for its DOS box. `wait-process`
+  reports it too, for programs the agent started. Agents before 0.14.0 do not
   report the pid, so it waits on the image name instead. Both default to
   `-WaitSeconds 3600`; exit 49 at the deadline. `exec` results carry `Pid`
   on 0.14.0+ agents (for `wait-process` and `kill`).

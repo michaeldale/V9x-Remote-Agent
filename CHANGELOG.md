@@ -2,6 +2,38 @@
 
 All notable changes to the V9x Remote Agent. Dates are in YYYY-MM-DD.
 
+## 0.21.0 (2026-12-29)
+
+### Added
+- `v9xctl rename` (also `move`, `mv`, `ren`; MCP `v9x_rename`): rename or
+  move a guest file or directory, for example to park a DLL or marker file
+  and put it back. `-Destination` is a full path or a bare new name in the
+  same folder. An existing destination is refused unless `-Replace` (files
+  only; it is set aside until the move has succeeded). Refuses the same
+  protected folders as `delete`.
+- `list` takes a wildcard in the last part of the path
+  (`list C:\WINDOWS\SYSTEM\V9X*.*`) or `-Filter`; MCP `v9x_list_dir` takes
+  `pattern`. On 0.21.0+ agents entries carry `ShortName`, the 8.3 name.
+- `wait-process` reports `ExitCode` for a program the agent started detached.
+- Protocol: `FILE_FIND`, `FILE_RENAME` and `PROCESS_EXIT`. The capability
+  word is full, so hosts recognise older agents by their release build ID or
+  their `UNSUPPORTED_OPERATION` answer.
+
+### Fixed
+- `exec -WaitForExit` reported `ExitCode` 0 whatever the program returned:
+  that was the launch's result. It now reports the program's own exit code,
+  or null when it is unknown (agents before 0.21.0, or a crash). An
+  `-ExpectedExitCode` given with it is now checked (exit 31); the default of
+  0 is not, so a program that ends nonzero does not start failing callers.
+  MCP `v9x_exec` with `wait_for_exit` does the same.
+- `list` failed for a directory over 16 KiB of entries, `C:\WINDOWS\SYSTEM`
+  among them, and for any directory with one non-ASCII name or one file over
+  4 GiB. It now pages through any size and returns such names; `pull-tree`
+  uses the same listing. It fetches a non-ASCII name by its 8.3 name where
+  that is ASCII (Windows 2000); where it is not (Windows 98 keeps accents
+  there) it fetches everything else, lists the file under `Skipped` and exits
+  40.
+
 ## 0.20.1 (2026-11-29)
 
 ### Added

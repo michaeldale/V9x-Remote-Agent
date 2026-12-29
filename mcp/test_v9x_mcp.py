@@ -510,7 +510,7 @@ class ToolCodecTests(unittest.TestCase):
         names = {tool["name"] for tool in v9x_mcp.TOOLS}
         for name in ("v9x_read_text", "v9x_hash", "v9x_delete", "v9x_ps", "v9x_kill", "v9x_reg_query",
                      "v9x_windows", "v9x_wait_file", "v9x_wait_process", "v9x_note",
-                     "v9x_wait_fault", "v9x_close_window"):
+                     "v9x_wait_fault", "v9x_close_window", "v9x_rename"):
             self.assertIn(name, names)
             self.assertTrue(callable(getattr(v9x_mcp.ToolHandler, name)))
 
@@ -520,6 +520,64 @@ class ToolCodecTests(unittest.TestCase):
         for name, method in methods.items():
             setattr(client, name, method)
         return client
+
+    def scripted_client(self, answers, build_id="test"):
+        """A client whose agent gives these answers: bytes, or None for
+        UNSUPPORTED_OPERATION. Returns it with the list of requests sent."""
+        sent = []
+        def expect(_types):
+            answer = answers.pop(0)
+            if answer is None:
+                raise v9x_mcp.V9xGuestError(3, 0, "unsupported operation")
+            return 0x0100, _types[0], 1, answer
+        client = self.fake_client(send=lambda msg, payload=b"": sent.append((msg, payload)), expect=expect)
+        client.hello["build_id"] = build_id
+        client.request_id = 0
+        return client, sent
+
+    def test_rename(self):
+        text = v9x_mcp.encode_string
+        client, sent = self.scripted_client([struct.pack("<I", 1)])
+        result = client.rename("C:/DIAG/NOWC.TXT", "NOWC.OFF", replace=True)
+        self.assertEqual(result, {"path": "C:\\DIAG\\NOWC.TXT", "new_path": "C:\\DIAG\\NOWC.OFF", "replaced": True})
+        self.assertEqual(sent, [(0x002C, struct.pack("<I", 1) + text("C:\\DIAG\\NOWC.TXT") + text("C:\\DIAG\\NOWC.OFF"))])
+        for source, target in (("A.DLL", "B.DLL"), ("C:\\A", "S\\B"), ("C:\\*", "B"), ("C:\\", "B"), ("C:\\A", "")):
+            with self.assertRaises(v9x_mcp.V9xError):
+                client.rename(source, target)
+        self.assertEqual(len(sent), 1)
+        old, sent = self.scripted_client([], build_id="v0.20.1")
+        with self.assertRaisesRegex(v9x_mcp.V9xError, "0.21.0"):
+            old.rename("C:\\A", "B")
+        self.assertEqual(sent, [])
+
+    def test_list_dir_pages_and_falls_back(self):
+        text = v9x_mcp.encode_string
+        def entry(name, short=b""):
+            return struct.pack("<IIH", 0x20, 5, len(name)) + name + struct.pack("<H", len(short)) + short
+        client, sent = self.scripted_client([
+            struct.pack("<II", 1, 1) + entry(b"Men\xfc.txt", b"MEN~1.TXT"),
+            struct.pack("<II", 1, 0) + entry(b"B.TXT")])
+        entries = client.list_dir("C:\\X", "*.TXT")
+        self.assertEqual([(e["name"], e["short_name"]) for e in entries], [("Men\u00fc.txt", "MEN~1.TXT"), ("B.TXT", "")])
+        self.assertEqual(sent, [(0x002B, struct.pack("<I", skip) + text("C:\\X") + text("*.TXT")) for skip in (0, 1)])
+        listing = struct.pack("<I", 2) + b"".join(
+            struct.pack("<II", 0x20, 1) + text(name) for name in ("v9xa.dll", "OTHER.DLL"))
+        for build, answers, requests in (("test", [None, listing], [0x002B, 0x0021]), ("v0.20.1", [listing], [0x0021])):
+            client, sent = self.scripted_client(answers, build)
+            self.assertEqual([e["name"] for e in client.list_dir("C:\\X", "V9X*")], ["v9xa.dll"])
+            self.assertEqual([msg for msg, _ in sent], requests)
+
+    def test_wait_for_exit_reports_the_programs_exit_code(self):
+        def run(answer, outcome="exited"):
+            client, _ = self.scripted_client([answer])
+            client.wait_fault = lambda *_a: {"outcome": outcome}
+            return v9x_mcp.ToolHandler.after_run(
+                client, {"result": "ok", "exit_code": 0, "pid": 7}, {"wait_for_exit": True})["exit_code"]
+        self.assertEqual(run(struct.pack("<II", 2, 3)), 3)
+        self.assertEqual(run(struct.pack("<II", 2, 0xFFFFFFFF)), -1)
+        self.assertIsNone(run(struct.pack("<II", 0, 0)))
+        self.assertIsNone(run(None))
+        self.assertIsNone(run(None, outcome="fault"))
 
     def test_note_sends_cleaned_text(self):
         sent = []
@@ -610,7 +668,7 @@ class JsonRpcTests(unittest.TestCase):
         self.assertIn("v9x_vnc", names)
         self.assertIn("v9x_relay_machines", names)
         self.assertIn("v9x_chat", names)
-        self.assertEqual(len(tools), 42)
+        self.assertEqual(len(tools), 43)
         # Every tool that talks to an agent can go through the relay.
         for tool in tools:
             if tool["name"] in ("v9x_discover", "v9x_relay_machines", "v9x_chat"):

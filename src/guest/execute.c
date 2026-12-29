@@ -221,6 +221,110 @@ static int v9x_send_pipe_data(V9xExecSlot *job, HANDLE pipe_handle,
     return 1;
 }
 
+/* ---- detached children: remembered for their exit code ---------------- */
+
+static void v9x_detached_clear(V9xDetachedJob *job)
+{
+    if (job->process != 0) CloseHandle(job->process);
+    job->process = 0;
+    job->process_id = 0ul;
+}
+
+/* Under detached_lock. */
+static void v9x_detached_reap_locked(V9xAgentState *machine)
+{
+    unsigned long i;
+    for (i = 0ul; i < V9X_DETACHED_MAX; ++i) {
+        V9xDetachedJob *job = &machine->detached[i];
+        if (job->process == 0 ||
+            WaitForSingleObject(job->process, 0ul) != WAIT_OBJECT_0) continue;
+        if (GetExitCodeProcess(job->process, &job->exit_code)) {
+            CloseHandle(job->process);
+            job->process = 0;
+        } else {
+            v9x_detached_clear(job);
+        }
+    }
+}
+
+/* Note the exit codes of finished children and let go of their handles. */
+void v9x_detached_reap(V9xAgentState *machine)
+{
+    EnterCriticalSection(&machine->detached_lock);
+    v9x_detached_reap_locked(machine);
+    LeaveCriticalSection(&machine->detached_lock);
+}
+
+/* Takes over `process`. A full table forgets its oldest finished child, or
+   its oldest one when all still run. */
+static void v9x_detached_track(V9xAgentState *machine, DWORD process_id,
+                               HANDLE process)
+{
+    V9xDetachedJob *chosen = 0;
+    unsigned long i;
+    EnterCriticalSection(&machine->detached_lock);
+    v9x_detached_reap_locked(machine);
+    for (i = 0ul; i < V9X_DETACHED_MAX; ++i) {
+        if (machine->detached[i].process_id == process_id) {
+            v9x_detached_clear(&machine->detached[i]);
+        }
+    }
+    for (i = 0ul; i < V9X_DETACHED_MAX; ++i) {
+        V9xDetachedJob *job = &machine->detached[i];
+        if (job->process_id == 0ul) {
+            chosen = job;
+            break;
+        }
+        if (chosen == 0 ||
+            (job->process == 0 && chosen->process != 0) ||
+            ((job->process == 0) == (chosen->process == 0) &&
+             job->order < chosen->order)) chosen = job;
+    }
+    v9x_detached_clear(chosen);
+    chosen->process_id = process_id;
+    chosen->process = process;
+    chosen->exit_code = 0ul;
+    chosen->order = ++machine->detached_order;
+    LeaveCriticalSection(&machine->detached_lock);
+}
+
+/* V9X_EXIT_*; *exit_code is set only for V9X_EXIT_EXITED. */
+DWORD v9x_detached_exit(V9xAgentState *machine, DWORD process_id,
+                        DWORD *exit_code)
+{
+    DWORD state = V9X_EXIT_UNKNOWN;
+    unsigned long i;
+    EnterCriticalSection(&machine->detached_lock);
+    v9x_detached_reap_locked(machine);
+    for (i = 0ul; i < V9X_DETACHED_MAX; ++i) {
+        V9xDetachedJob *job = &machine->detached[i];
+        if (job->process_id != process_id) continue;
+        state = job->process != 0 ? V9X_EXIT_RUNNING : V9X_EXIT_EXITED;
+        if (state == V9X_EXIT_EXITED) *exit_code = job->exit_code;
+        break;
+    }
+    LeaveCriticalSection(&machine->detached_lock);
+    return state;
+}
+
+/* Windows may give a finished child's pid to another program. When `process`
+   (opened from that pid) runs although our child has exited, forget the
+   child, so its exit code is never reported for the other program. */
+void v9x_detached_check_reuse(V9xAgentState *machine, DWORD process_id,
+                              HANDLE process)
+{
+    unsigned long i;
+    EnterCriticalSection(&machine->detached_lock);
+    for (i = 0ul; i < V9X_DETACHED_MAX; ++i) {
+        V9xDetachedJob *job = &machine->detached[i];
+        if (job->process_id == process_id && job->process == 0 &&
+            WaitForSingleObject(process, 0ul) == WAIT_TIMEOUT) {
+            v9x_detached_clear(job);
+        }
+    }
+    LeaveCriticalSection(&machine->detached_lock);
+}
+
 static DWORD WINAPI v9x_execution_worker(LPVOID parameter)
 {
     V9xExecSlot *job = (V9xExecSlot *)parameter;
@@ -329,8 +433,11 @@ static DWORD WINAPI v9x_execution_worker(LPVOID parameter)
     if (detach) {
         /* Fire-and-forget launch: no capture and no wait, so a child that
            lives past this request (installer, START-style spawn) can never
-           hold the execution slot. Exit code 0 is nominal. */
+           hold the execution slot. Exit code 0 is nominal; the real one is
+           PROCESS_EXIT's to report, from the handle kept here. */
         exit_code = 0ul;
+        v9x_detached_track(job->owner->machine, child_pid, process.hProcess);
+        process.hProcess = 0;
         goto complete_job;
     }
     for (;;) {

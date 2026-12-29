@@ -68,6 +68,7 @@ operator key comes from `%USERPROFILE%\.v9x\operator.key` or
 | `v9x_mkdir` | Idempotent directory creation |
 | `v9x_read_text` | A guest text file inline: last `tail` lines, lines containing `match`, bounded (agent 0.13.0+) |
 | `v9x_hash` | Size, CRC32, SHA-256 of a guest file; `local_path` compares with a host file (0.13.0+) |
+| `v9x_rename` | Rename or move a file or directory (`replace` for an existing file); refuses what `v9x_delete` refuses (0.21.0+) |
 | `v9x_delete` | Delete a file, or a directory (`recursive`, `force`); refuses roots, WINDOWS, SYSTEM, the agent folder (0.13.0+) |
 | `v9x_ps` | Guest processes; marks the agent and its exec jobs (0.13.0+, Windows 9x/2000) |
 | `v9x_kill` | Terminate a process by pid or unique name, e.g. a stuck exec job (0.13.0+) |

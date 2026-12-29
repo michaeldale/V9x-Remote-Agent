@@ -282,6 +282,7 @@ void v9x_agent_run(void)
     state.update_check_on_startup = 0;
     state.update_available[0] = '\0';
     InitializeCriticalSection(&state.chat_lock);
+    InitializeCriticalSection(&state.detached_lock);
     for (slot = 0; slot < V9X_MAX_CONNECTIONS; ++slot) {
         v9x_connections[slot].in_use = 0l;
         v9x_connections[slot].socket = INVALID_SOCKET;

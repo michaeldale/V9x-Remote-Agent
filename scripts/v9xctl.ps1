@@ -89,7 +89,7 @@ param(
     [ArgumentCompleter({
         param($commandName, $parameterName, $wordToComplete)
         @('discover', 'ping', 'info', 'inventory', 'exec', 'shell', 'stat', 'list', 'mkdir',
-          'put', 'get', 'push-tree', 'pull-tree', 'wait-file', 'delete', 'hash', 'cat', 'ps', 'kill', 'reg',
+          'put', 'get', 'push-tree', 'pull-tree', 'wait-file', 'delete', 'rename', 'hash', 'cat', 'ps', 'kill', 'reg',
           'windows', 'wait-window', 'close-window', 'wait-process', 'wait-fault', 'note',
           'download', 'update', 'reboot', 'reset', 'shutdown',
           'wait-desktop', 'screenshot', 'input', 'display', 'vnc', 'help') |
@@ -198,13 +198,15 @@ param(
     [switch]$Recurse,
     # delete: clear read-only/hidden/system attributes first.
     [switch]$Force,
+    # rename: replace an existing destination file.
+    [switch]$Replace,
     # cat: only the last N lines (after -Match filtering); 0 = all.
     [ValidateRange(0, 1000000)]
     [int]$Tail = 0,
     # cat: only lines containing this text (case-insensitive); wait-file:
     # wait until the file has such a line.
     [string]$Match = '',
-    # pull-tree: only files whose name matches this wildcard (V9XGRAB*.BMP).
+    # list, pull-tree: only files whose name matches this wildcard (V9XGRAB*.BMP).
     [string]$Filter = '',
     # cat: most bytes of text to return (the agent caps it near 64 KiB).
     [ValidateRange(1, 65512)]
@@ -512,6 +514,80 @@ function Invoke-V9xRequest {
         -ExpectedTypes $Expected -GuestErrorExitCode $GuestErrorExitCode
     $RequestId.Value = [uint32]($RequestId.Value + 1)
     return ,$frame.Payload
+}
+
+# Messages added in 0.21.0 have no capability bit (the word is full). A
+# released build ID ("v0.20.1") says at once that the agent is too old, which
+# saves a relay round trip; any other build is asked, and answers
+# UNSUPPORTED_OPERATION (status 3) when it lacks the message.
+function Test-V9xAgentBefore {
+    param([version]$Version)
+    return $script:hello.BuildId -match '^v(\d+\.\d+\.\d+)$' -and [version]$Matches[1] -lt $Version
+}
+
+# A 0.21.0+ request: its answer, or $null when the agent lacks the message.
+function Invoke-V9xNewRequest {
+    param($Stream, [ref]$RequestId, [uint16]$Type, [byte[]]$Payload, [uint16]$Expected,
+          [int]$GuestErrorExitCode = 23)
+    if (Test-V9xAgentBefore '0.21.0') { return $null }
+    try {
+        return ,(Invoke-V9xRequest -Stream $Stream -RequestId $RequestId -Type $Type -Payload $Payload `
+            -Expected $Expected -GuestErrorExitCode $GuestErrorExitCode)
+    } catch {
+        if ($_.Exception.Data['V9xStatus'] -ne 3) { throw }
+        $RequestId.Value = [uint32]($RequestId.Value + 1)
+        return $null
+    }
+}
+
+# The entries of a guest directory, of any size, optionally only those
+# matching -Pattern. Agents before 0.21.0 list at most 16 KiB of ASCII names
+# and leave the matching to us.
+function Get-V9xGuestEntries {
+    param($Stream, [ref]$RequestId, [string]$Path, [string]$Pattern = '')
+    $entries = [Collections.Generic.List[object]]::new()
+    for (;;) {
+        $answer = Invoke-V9xNewRequest -Stream $Stream -RequestId $RequestId -Type 0x002B `
+            -Payload (New-V9xFindPayload -Path $Path -Pattern $Pattern -Skip ([uint32]$entries.Count)) `
+            -Expected 0x802B -GuestErrorExitCode 40
+        if ($null -eq $answer) { break }
+        $page = ConvertFrom-V9xFindPayload -Payload $answer
+        foreach ($entry in $page.Entries) { $entries.Add($entry) }
+        if (-not $page.More) { return $entries.ToArray() }
+        if ($page.Entries.Count -eq 0) { throw 'The guest sent an empty page of a longer directory listing.' }
+    }
+    try {
+        $answer = Invoke-V9xRequest -Stream $Stream -RequestId $RequestId -Type 0x0021 `
+            -Payload (New-V9xPathPayload -Path $Path) -Expected 0x8021 -GuestErrorExitCode 40
+    } catch {
+        if ($_.Exception.Message -notmatch 'listing too large|non-ASCII directory entry') { throw }
+        $exception = [InvalidOperationException]::new("$($_.Exception.Message). Agent 0.21.0+ can list this directory; update it: .\scripts\v9xctl.ps1 update -Source .\build\install")
+        $exception.Data['V9xExitCode'] = 40
+        throw $exception
+    }
+    # Windows matches *.* against names without a dot too.
+    $like = if ($Pattern -eq '*.*') { '*' } else { $Pattern.Replace('[', '`[').Replace(']', '`]') }
+    return @(ConvertFrom-V9xListPayload -Payload $answer | Where-Object { -not $like -or $_.Name -like $like })
+}
+
+# The exit code of a detached program that has ended, or $null when the
+# agent does not know it (older than 0.21.0, restarted since, or the program
+# was not started by it).
+function Get-V9xGuestExitCode {
+    param($Stream, [ref]$RequestId, [uint32]$ProcessId)
+    if (-not $ProcessId) { return $null }
+    try {
+        $answer = Invoke-V9xNewRequest -Stream $Stream -RequestId $RequestId -Type 0x0083 `
+            -Payload ([BitConverter]::GetBytes($ProcessId)) -Expected 0x8083 -GuestErrorExitCode 49
+    } catch {
+        # The wait itself has succeeded; a dropped connection only costs the code.
+        if (-not (Test-V9xTransportFailure $_.Exception)) { throw }
+        return $null
+    }
+    if ($null -eq $answer) { return $null }
+    if ($answer.Length -ne 8) { throw 'Invalid PROCESS_EXIT response.' }
+    if ([BitConverter]::ToUInt32($answer, 0) -ne 2) { return $null }
+    return [BitConverter]::ToUInt32($answer, 4)
 }
 
 function Get-V9xGuestStat {
@@ -1098,6 +1174,7 @@ function Read-V9xOperationFrame {
         $exception = [InvalidOperationException]::new(
             "Guest error $($guestError.Status) (Win32 $($guestError.NativeError)): $($guestError.Detail)")
         $exception.Data['V9xExitCode'] = $GuestErrorExitCode
+        $exception.Data['V9xStatus'] = [int]$guestError.Status
         throw $exception
     }
     if ($ExpectedTypes -notcontains $frame.Type) {
@@ -1379,9 +1456,9 @@ $script:V9xVerbs = [ordered]@{
         Required = @{ RemotePath = '-Path' }
     }
     'list' = @{
-        Purpose = 'Directory listing (bounded to 16 KiB)'
-        Usage = 'list [-Path] <guest dir>'
-        Example = 'list -Path C:\V9XREMOTE\JOBS -Json'
+        Purpose = 'Directory listing; wildcards in the last part, or -Filter, keep matching names'
+        Usage = 'list [-Path] <guest dir>[\<wildcard>] [-Filter <wildcard>]'
+        Example = 'list C:\WINDOWS\SYSTEM\V9X*.* -Json'
         Required = @{ RemotePath = '-Path' }
     }
     'mkdir' = @{
@@ -1419,6 +1496,12 @@ $script:V9xVerbs = [ordered]@{
         Usage = 'delete -Path <guest path> [-Recurse] [-Force]'
         Example = 'delete -Path C:\V9XREMOTE\JOBS\old -Recurse -Json'
         Required = @{ RemotePath = '-Path' }
+    }
+    'rename' = @{
+        Purpose = 'Rename or move a guest file or directory (agent 0.21.0+; refuses what delete refuses, and an existing destination without -Replace)'
+        Usage = 'rename [-Path] <guest path> -Destination <new full path, or a new name in the same folder> [-Replace]'
+        Example = 'rename C:\V9XDIAG\NOWC.TXT -Destination NOWC.OFF -Json'
+        Required = @{ RemotePath = '-Path'; Destination = '-Destination' }
     }
     'hash' = @{
         Purpose = 'Size, CRC32 and SHA-256 of a guest file; with -Source, compare to a local file (agent 0.13.0+)'
@@ -1616,6 +1699,7 @@ function Write-V9xVerbUsage {
 # Names agents reach for that mean an existing verb.
 $script:V9xVerbAliases = @{
     'ls' = 'list'; 'dir' = 'list'; 'pull' = 'get'; 'push' = 'put'; 'status' = 'info'
+    'move' = 'rename'; 'mv' = 'rename'; 'ren' = 'rename'
     'rm' = 'delete'; 'del' = 'delete'; 'type' = 'cat'; 'tail' = 'cat'; 'read' = 'cat'
     'sha256' = 'hash'; 'md5' = 'hash'; 'checksum' = 'hash'; 'tasklist' = 'ps'
     'processes' = 'ps'; 'taskkill' = 'kill'; 'regquery' = 'reg'; 'wait-ready' = 'wait-desktop'; 'wait-for-window' = 'wait-window'
@@ -1668,7 +1752,7 @@ if ($Target) {
 $verbEntry = $script:V9xVerbs[$Action]
 # Position 1 belongs to vnc/help there; for path verbs it is the guest path.
 # get's guest path is Source (Destination remains explicit).
-if ($VncCommand -and $Action -in @('list', 'cat', 'stat', 'get', 'hash')) {
+if ($VncCommand -and $Action -in @('list', 'cat', 'stat', 'get', 'hash', 'rename')) {
     $pathParameter = if ($Action -eq 'get') { 'Source' } else { 'RemotePath' }
     if ($PSBoundParameters.ContainsKey($pathParameter)) {
         Write-V9xVerbUsage -Writer ([Console]::Error) -Verb $Action -Problem 'Give the guest path either positionally or by name, not both.'
@@ -1703,9 +1787,42 @@ if ($Action -eq 'push-tree' -and -not (Test-Path -LiteralPath $Source -PathType 
     [Console]::Error.WriteLine("Local source directory not found: $Source")
     exit 11
 }
-if ($Filter -and $Action -ne 'pull-tree') {
-    Write-V9xVerbUsage -Writer ([Console]::Error) -Verb $Action -Problem '-Filter applies only to pull-tree.'
+if ($Filter -and $Action -notin @('list', 'pull-tree')) {
+    Write-V9xVerbUsage -Writer ([Console]::Error) -Verb $Action -Problem '-Filter applies only to list and pull-tree.'
     exit 10
+}
+if ($Replace -and $Action -ne 'rename') {
+    Write-V9xVerbUsage -Writer ([Console]::Error) -Verb 'rename' -Problem '-Replace is a rename option (put always replaces).'
+    exit 10
+}
+if ($Action -eq 'list') {
+    # C:\WINDOWS\SYSTEM\V9X*.DRV: the last part is the pattern.
+    $listPath = $RemotePath.Replace('/', '\')
+    $listPattern = $Filter
+    if ($listPath -match '^(.*\\)([^\\]*[*?][^\\]*)$') {
+        if ($Filter) {
+            Write-V9xVerbUsage -Writer ([Console]::Error) -Verb $Action -Problem 'Give the wildcard in -Path or in -Filter, not both.'
+            exit 10
+        }
+        $listPath = $Matches[1]
+        $listPattern = $Matches[2]
+        if ($listPath -notmatch '^[A-Za-z]:\\$') { $listPath = $listPath.TrimEnd('\') }
+    }
+    if ($listPath -match '[*?]' -or $listPattern -match '[\\/:]') {
+        Write-V9xVerbUsage -Writer ([Console]::Error) -Verb $Action -Problem 'Wildcards go in the last part of the path only.'
+        exit 10
+    }
+}
+if ($Action -eq 'rename') {
+    $renameFrom = $RemotePath.Replace('/', '\').TrimEnd('\')
+    $renameTo = $Destination.Replace('/', '\').TrimEnd('\')
+    # Never a path relative to wherever the agent happens to run.
+    if ($renameFrom -notmatch '^[A-Za-z]:\\.' -or ($renameFrom + $renameTo) -match '[*?]' -or
+        ($renameTo -notmatch '^[A-Za-z]:\\.' -and $renameTo -match '[\\:]')) {
+        Write-V9xVerbUsage -Writer ([Console]::Error) -Verb $Action -Problem '-Path is a full guest path, -Destination a full guest path or a bare new name; no wildcards.'
+        exit 10
+    }
+    if ($renameTo -notmatch '\\') { $renameTo = $renameFrom.Substring(0, $renameFrom.LastIndexOf('\') + 1) + $renameTo }
 }
 if ($Action -eq 'hash' -and $Source -and -not (Test-Path -LiteralPath $Source -PathType Leaf)) {
     [Console]::Error.WriteLine("Local file to compare not found: $Source")
@@ -2784,7 +2901,11 @@ try {
             Pid = $(if ($ProcessId) { $ProcessId } else { $null }); Name = $Name
             WasRunning = $waited.WasRunning; Exited = @($waited.Processes | ForEach-Object { $_.Name })
             WaitedMilliseconds = $waited.WaitedMilliseconds
+            # Known for a program this agent started detached (0.21.0+).
+            ExitCode = $null
         }
+        $exitPid = if ($ProcessId) { $ProcessId } elseif (@($waited.Processes).Count -eq 1) { @($waited.Processes)[0].Pid } else { 0 }
+        $result.ExitCode = Get-V9xGuestExitCode -Stream $script:stream -RequestId ([ref]$requestId) -ProcessId $exitPid
         if ($Json) { $result | ConvertTo-Json -Depth 4 -Compress } else { $result | Format-List }
         exit 0
     }
@@ -2814,6 +2935,24 @@ try {
             -ExpectedTypes 0x80A0 -GuestErrorExitCode 40
         $result = [ordered]@{ Success = $true; RequestId = $requestId; AgentBuild = $hello.BuildId; Text = $cleanNote }
         if ($Json) { $result | ConvertTo-Json -Compress } else { [pscustomobject]$result | Format-List }
+        exit 0
+    }
+
+    if ($Action -eq 'rename') {
+        $answer = Invoke-V9xNewRequest -Stream $stream -RequestId ([ref]$requestId) -Type 0x002C `
+            -Payload (New-V9xRenamePayload -Path $renameFrom -NewPath $renameTo -Replace:$Replace) `
+            -Expected 0x802C -GuestErrorExitCode 40
+        if ($null -eq $answer) {
+            $exitCategory = 23
+            throw "Agent build '$($hello.BuildId)' cannot rename (needs agent 0.21.0+ on Windows). Update it first: .\scripts\v9xctl.ps1 update -Source .\build\install"
+        }
+        if ($answer.Length -ne 4) { throw 'Invalid FILE_RENAME_RESPONSE payload.' }
+        $result = [pscustomobject]@{
+            Success = $true; RequestId = [uint32]($requestId - 1); AgentBuild = $hello.BuildId
+            Path = $renameFrom; Destination = $renameTo
+            Replaced = [bool][BitConverter]::ToUInt32($answer, 0)
+        }
+        if ($Json) { $result | ConvertTo-Json -Compress } else { $result | Format-List }
         exit 0
     }
 
@@ -2961,14 +3100,10 @@ try {
                 Size = $stat.Size; Attributes = $stat.Attributes; NativeError = $stat.NativeError
             }
         } elseif ($Action -eq 'list') {
-            $payload = New-V9xPathPayload -Path $RemotePath
-            $bytes = New-V9xFrameBytes -Type 0x0021 -RequestId $requestId -Payload $payload
-            $stream.Write($bytes, 0, $bytes.Length)
-            $frame = Read-V9xOperationFrame -Stream $stream -RequestId $requestId `
-                -ExpectedTypes 0x8021 -GuestErrorExitCode 40
-            $entries = @(ConvertFrom-V9xListPayload -Payload $frame.Payload)
+            $entries = @(Get-V9xGuestEntries -Stream $stream -RequestId ([ref]$requestId) `
+                -Path $listPath -Pattern $listPattern)
             $result = [pscustomobject]@{
-                Success = $true; RequestId = $requestId; AgentBuild = $hello.BuildId
+                Success = $true; RequestId = [uint32]($requestId - 1); AgentBuild = $hello.BuildId
                 Path = $RemotePath; Count = $entries.Count; Entries = $entries
             }
         } elseif ($Action -eq 'mkdir') {
@@ -3012,43 +3147,52 @@ try {
             if ($guestRoot -notmatch '^[A-Za-z]:\\$') { $guestRoot = $guestRoot.TrimEnd('\') }
             $localRoot = [IO.Path]::GetFullPath($Destination)
             New-Item -ItemType Directory -Force -Path $localRoot | Out-Null
-            $pending = [Collections.Generic.Queue[string]]::new()
-            $pending.Enqueue('')
+            # Each directory as (local relative path, guest relative path):
+            # they differ where a non-ASCII name is reached by its 8.3 name.
+            $pending = [Collections.Generic.Queue[object]]::new()
+            $pending.Enqueue(@('', ''))
             $pulled = [Collections.Generic.List[object]]::new()
+            $skipped = [Collections.Generic.List[string]]::new()
             [uint64]$totalBytes = 0
             $directoryCount = 0
             while ($pending.Count -gt 0) {
-                $relativeDirectory = $pending.Dequeue()
-                $guestDirectory = Join-V9xGuestPath -Parent $guestRoot -Child $relativeDirectory
+                $relativeDirectory, $guestRelativeDirectory = $pending.Dequeue()
+                $guestDirectory = Join-V9xGuestPath -Parent $guestRoot -Child $guestRelativeDirectory
                 ++$directoryCount
-                $payload = New-V9xPathPayload -Path $guestDirectory
-                $bytes = New-V9xFrameBytes -Type 0x0021 -RequestId $requestId -Payload $payload
-                $stream.Write($bytes, 0, $bytes.Length)
-                $frame = Read-V9xOperationFrame -Stream $stream -RequestId $requestId `
-                    -ExpectedTypes 0x8021 -GuestErrorExitCode 40
-                $requestId = [uint32]($requestId + 1)
-                $entries = @(ConvertFrom-V9xListPayload -Payload $frame.Payload | Sort-Object Name)
+                $entries = @(Get-V9xGuestEntries -Stream $stream -RequestId ([ref]$requestId) `
+                    -Path $guestDirectory | Sort-Object Name)
                 foreach ($entry in $entries) {
+                    if (-not $entry.IsDirectory -and $Filter -and $entry.Name -notlike $Filter) { continue }
+                    $guestName = $entry.Name
+                    if ($guestName -match '[^\x01-\x7f]') {
+                        $guestName = $entry.ShortName
+                        if (-not $guestName -or $guestName -match '[^\x01-\x7f]') {
+                            # Windows 9x keeps accents in 8.3 names too, and
+                            # protocol paths are ASCII. Fetch the rest, then fail.
+                            $skipped.Add("$guestDirectory\$($entry.Name)")
+                            [Console]::Error.WriteLine("WARNING: skipped '$($entry.Name)' in ${guestDirectory}: neither its long nor its 8.3 name is ASCII.")
+                            continue
+                        }
+                    }
+                    $guestRelative = if ($guestRelativeDirectory) { "$guestRelativeDirectory\$guestName" } else { $guestName }
                     $relative = if ($relativeDirectory) { "$relativeDirectory\$($entry.Name)" } else { $entry.Name }
                     if ($entry.IsDirectory) {
-                        $pending.Enqueue($relative)
-                        continue
-                    }
-                    if ($Filter -and $entry.Name -notlike $Filter) {
+                        $pending.Enqueue(@($relative, $guestRelative))
                         continue
                     }
                     $transfer = Invoke-V9xGetInternal -Stream $stream -RequestId ([ref]$requestId) `
-                        -GuestPath (Join-V9xGuestPath -Parent $guestRoot -Child $relative) `
+                        -GuestPath (Join-V9xGuestPath -Parent $guestRoot -Child $guestRelative) `
                         -LocalPath (Join-Path $localRoot $relative)
                     $totalBytes += $transfer.Size
                     $pulled.Add([pscustomobject]@{ Name = $relative; Bytes = $transfer.Size; Crc32 = ('{0:X8}' -f $transfer.Crc32) })
                 }
             }
             $result = [pscustomobject]@{
-                Success = $true; RequestId = [uint32]($requestId - 1)
+                Success = ($skipped.Count -eq 0); RequestId = [uint32]($requestId - 1)
                 AgentBuild = $hello.BuildId; Source = $guestRoot
                 Destination = $localRoot; Directories = $directoryCount
                 Files = $pulled.Count; Bytes = $totalBytes; Entries = $pulled.ToArray()
+                Skipped = $skipped.ToArray()
             }
         } else {
             $sourceRoot = (Get-Item -LiteralPath $Source).FullName.TrimEnd('\')
@@ -3078,6 +3222,7 @@ try {
             }
         }
         if ($Json) { $result | ConvertTo-Json -Depth 6 -Compress } else { $result | Format-List }
+        if ($Action -eq 'pull-tree' -and $skipped.Count -gt 0) { exit 40 }
         exit 0
     }
 
@@ -3140,7 +3285,7 @@ try {
     elseif ($complete.ResultCategory -eq 2) { $outcomeExit = 32 }
     elseif ($complete.ResultCategory -eq 3) { $outcomeExit = 33 }
     elseif ($complete.ResultCategory -ne 0) { $outcomeExit = 30 }
-    elseif ($ExpectedExitCode -notcontains $complete.ExitCode) { $outcomeExit = 31 }
+    elseif (-not $WaitForExit -and $ExpectedExitCode -notcontains $complete.ExitCode) { $outcomeExit = 31 }
     $result = [pscustomobject]@{
         Success = ($outcomeExit -eq 0)
         RequestId = $requestId
@@ -3167,7 +3312,9 @@ try {
         Pid = $complete.Pid
     }
     # -WaitForExit: the detached program is done when its process is gone.
-    # Its exit code is not known (nothing waits on the handle in the guest).
+    # EXEC_COMPLETE's 0 is only the launch; the agent (0.21.0+) keeps the real
+    # exit code. Unknown is $null, never 0.
+    if ($WaitForExit) { $result.ExitCode = $null }
     if ($WaitForExit -and $outcomeExit -eq 0) {
         $exitRequest = [uint32]($requestId + 201)
         $exitName = ''
@@ -3201,6 +3348,20 @@ try {
                 WaitedForExit = $true; ExitWaitedMilliseconds = $waited.WaitedMilliseconds
                 WasRunning = $waited.WasRunning
             })
+        }
+        if ($outcomeExit -eq 0) {
+            $result.ExitCode = Get-V9xGuestExitCode -Stream $script:stream -RequestId ([ref]$exitRequest) -ProcessId $exitPid
+            # Only an -ExpectedExitCode the caller gave is held against it:
+            # the default of 0 would turn every nonzero finish that callers
+            # have so far read from the program's own output into a failure.
+            if ($PSBoundParameters.ContainsKey('ExpectedExitCode')) {
+                if ($null -eq $result.ExitCode) {
+                    [Console]::Error.WriteLine("Note: the exit code is unknown, so -ExpectedExitCode was not checked (needs agent 0.21.0+).")
+                } elseif ($ExpectedExitCode -notcontains $result.ExitCode) {
+                    $outcomeExit = 31
+                    $result.Success = $false
+                }
+            }
         }
     }
     # -WaitForFile: the program (often -Detach'ed) signals completion by

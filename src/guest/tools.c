@@ -8,7 +8,8 @@
 #include "v9xremote/textscan.h"
 
 /* The verbs agents kept improvising with exec + get (agent 0.13.0+):
-   FILE_DELETE, FILE_HASH, FILE_READ_TEXT (`cat`), PROCESS_LIST, PROCESS_KILL,
+   FILE_DELETE, FILE_HASH, FILE_READ_TEXT (`cat`), FILE_FIND (`list`) and
+   FILE_RENAME (0.21.0+), PROCESS_LIST, PROCESS_KILL,
    a read-only REG_QUERY and WINDOW_LIST. See docs\protocol.md. */
 
 #define V9X_DELETE_DEPTH_MAX 24
@@ -183,15 +184,38 @@ static int v9x_delete_tree(char *path, unsigned long length, int depth, int forc
     return 1;
 }
 
+/* Never a drive or share root, the Windows or system directory, the agent's
+   own folder, or anything that contains one of them. Single files inside
+   them (a driver being replaced) are fine. `full` is a resolved path with no
+   trailing backslash. */
+static int v9x_tools_protected(const char *full, unsigned long full_length)
+{
+    char directory[MAX_PATH];
+    if (full_length <= 3ul || (full[0] == '\\' && full[1] == '\\')) return 1;
+    directory[0] = '\0';
+    (void)GetWindowsDirectoryA(directory, sizeof(directory));
+    if (directory[0] != '\0' && v9x_tools_covers(full, directory)) return 1;
+    directory[0] = '\0';
+    (void)GetSystemDirectoryA(directory, sizeof(directory));
+    if (directory[0] != '\0' && v9x_tools_covers(full, directory)) return 1;
+    return v9x_tools_covers(full, "C:\\V9XREMOTE");
+}
+
+/* Absolute path without trailing backslashes; its length, or 0. */
+static unsigned long v9x_tools_resolve(const char *requested, char *full)
+{
+    char *file_part;
+    unsigned long length = GetFullPathNameA(requested, MAX_PATH, full, &file_part);
+    if (length == 0ul || length >= MAX_PATH) return 0ul;
+    while (length > 3ul && full[length - 1ul] == '\\') full[--length] = '\0';
+    return length;
+}
+
 static int v9x_handle_delete(V9xConnection *conn, DWORD request_id,
                              const unsigned char *payload, unsigned long length)
 {
     char requested[MAX_PATH];
     char full[MAX_PATH];
-    char windows_dir[MAX_PATH];
-    char system_dir[MAX_PATH];
-    char agent_dir[MAX_PATH];
-    char *file_part;
     unsigned long offset = 4ul;
     unsigned long full_length;
     DWORD flags;
@@ -205,24 +229,12 @@ static int v9x_handle_delete(V9xConnection *conn, DWORD request_id,
                                ERROR_INVALID_PARAMETER, "invalid delete request");
     }
     flags = v9x_read_u32(payload);
-    full_length = GetFullPathNameA(requested, MAX_PATH, full, &file_part);
-    if (full_length == 0ul || full_length >= MAX_PATH) {
+    full_length = v9x_tools_resolve(requested, full);
+    if (full_length == 0ul) {
         return v9x_tools_error(conn, request_id, V9X_STATUS_INVALID_PAYLOAD,
                                GetLastError(), "delete path could not be resolved");
     }
-    while (full_length > 3ul && full[full_length - 1ul] == '\\') full[--full_length] = '\0';
-    windows_dir[0] = '\0';
-    system_dir[0] = '\0';
-    (void)GetWindowsDirectoryA(windows_dir, sizeof(windows_dir));
-    (void)GetSystemDirectoryA(system_dir, sizeof(system_dir));
-    lstrcpynA(agent_dir, "C:\\V9XREMOTE", sizeof(agent_dir));
-    /* Never a drive or share root, the Windows or system directory, the
-       agent's own folder, or anything that contains one of them. Single
-       files inside them (a driver being replaced) are fine. */
-    if (full_length <= 3ul || (full[0] == '\\' && full[1] == '\\') ||
-        (windows_dir[0] != '\0' && v9x_tools_covers(full, windows_dir)) ||
-        (system_dir[0] != '\0' && v9x_tools_covers(full, system_dir)) ||
-        v9x_tools_covers(full, agent_dir)) {
+    if (v9x_tools_protected(full, full_length)) {
         return v9x_tools_error(conn, request_id, V9X_STATUS_ACCESS_DENIED,
                                ERROR_ACCESS_DENIED,
                                "refused: a root, the Windows or system directory, "
@@ -267,6 +279,193 @@ static int v9x_handle_delete(V9xConnection *conn, DWORD request_id,
     v9x_write_u32(conn->response + 4, count.directories);
     return v9x_send_frame(conn, V9X_MSG_FILE_DELETE_RESPONSE, request_id,
                           conn->response, 8ul);
+}
+
+/* ---- FILE_RENAME ---------------------------------------------------- */
+
+/* Rename or move a file or directory. An existing destination is refused,
+   or with V9X_RENAME_REPLACE (files only) set aside as .V9X.BAK until the
+   move has succeeded, as an upload does. */
+static int v9x_handle_rename(V9xConnection *conn, DWORD request_id,
+                             const unsigned char *payload, unsigned long length)
+{
+    char requested[MAX_PATH];
+    char from[MAX_PATH];
+    char to[MAX_PATH];
+    char backup[MAX_PATH + 16];
+    unsigned long offset = 4ul;
+    unsigned long from_length;
+    unsigned long to_length = 0ul;
+    DWORD flags = 0ul;
+    DWORD from_attributes;
+    DWORD to_attributes;
+    DWORD native_error;
+    DWORD replaced = 0ul;
+    if (length < 4ul || ((flags = v9x_read_u32(payload)) & ~V9X_RENAME_REPLACE) != 0ul ||
+        !v9x_tools_string(payload, length, &offset, requested, MAX_PATH - 1ul, 0)) {
+        return v9x_tools_error(conn, request_id, V9X_STATUS_INVALID_PAYLOAD,
+                               ERROR_INVALID_PARAMETER, "invalid rename request");
+    }
+    from_length = v9x_tools_resolve(requested, from);
+    if (!v9x_tools_string(payload, length, &offset, requested, MAX_PATH - 1ul, 0) ||
+        offset != length) {
+        return v9x_tools_error(conn, request_id, V9X_STATUS_INVALID_PAYLOAD,
+                               ERROR_INVALID_PARAMETER, "invalid rename request");
+    }
+    to_length = v9x_tools_resolve(requested, to);
+    if (from_length == 0ul || to_length == 0ul) {
+        return v9x_tools_error(conn, request_id, V9X_STATUS_INVALID_PAYLOAD,
+                               ERROR_INVALID_NAME, "rename path could not be resolved");
+    }
+    if (v9x_tools_protected(from, from_length) || v9x_tools_protected(to, to_length)) {
+        return v9x_tools_error(conn, request_id, V9X_STATUS_ACCESS_DENIED,
+                               ERROR_ACCESS_DENIED,
+                               "refused: a root, the Windows or system directory, "
+                               "the agent folder, or a folder containing one");
+    }
+    from_attributes = GetFileAttributesA(from);
+    if (from_attributes == 0xfffffffful) {
+        native_error = GetLastError();
+        return v9x_tools_error(conn, request_id, v9x_tools_status(native_error),
+                               native_error, "rename source not found");
+    }
+    if ((from_attributes & FILE_ATTRIBUTE_DIRECTORY) == 0ul) v9x_flush_ini_cache(from);
+    to_attributes = GetFileAttributesA(to);
+    /* The same name in another case is one entry, not a destination. */
+    if (to_attributes != 0xfffffffful && !v9x_tools_same(from, to)) {
+        if ((to_attributes & FILE_ATTRIBUTE_DIRECTORY) != 0ul) {
+            return v9x_tools_error(conn, request_id, V9X_STATUS_ACCESS_DENIED,
+                                   ERROR_ALREADY_EXISTS,
+                                   "destination is an existing directory (give the full new name)");
+        }
+        if ((flags & V9X_RENAME_REPLACE) == 0ul) {
+            return v9x_tools_error(conn, request_id, V9X_STATUS_ACCESS_DENIED,
+                                   ERROR_ALREADY_EXISTS,
+                                   "destination exists (use -Replace)");
+        }
+        if ((from_attributes & FILE_ATTRIBUTE_DIRECTORY) != 0ul ||
+            (to_attributes & FILE_ATTRIBUTE_READONLY) != 0ul ||
+            to_length + 8ul >= MAX_PATH) {
+            return v9x_tools_error(conn, request_id, V9X_STATUS_ACCESS_DENIED,
+                                   ERROR_ACCESS_DENIED,
+                                   "cannot replace: the source is a directory, or the "
+                                   "destination is read-only or its path too long");
+        }
+        v9x_flush_ini_cache(to);
+        lstrcpyA(backup, to);
+        lstrcatA(backup, ".V9X.BAK");
+        (void)DeleteFileA(backup);
+        if (!MoveFileA(to, backup)) {
+            native_error = GetLastError();
+            return v9x_tools_error(conn, request_id, v9x_tools_status(native_error),
+                                   native_error, "destination could not be set aside (in use?)");
+        }
+        replaced = 1ul;
+    }
+    if (!MoveFileA(from, to)) {
+        native_error = GetLastError();
+        if (replaced != 0ul) (void)MoveFileA(backup, to);
+        v9x_log_event("file-rename-failed", from);
+        return v9x_tools_error(conn, request_id, v9x_tools_status(native_error),
+                               native_error,
+                               "rename failed (in use, no such folder, or a directory "
+                               "moved to another drive?)");
+    }
+    if (replaced != 0ul) (void)DeleteFileA(backup);
+    v9x_log_event("file-rename-from", from);
+    v9x_log_event("file-rename-to", to);
+    v9x_write_u32(conn->response, replaced);
+    return v9x_send_frame(conn, V9X_MSG_FILE_RENAME_RESPONSE, request_id,
+                          conn->response, 4ul);
+}
+
+/* ---- FILE_FIND ------------------------------------------------------ */
+
+/* One page of a directory: entries from number `skip` on that match the
+   pattern, as many as fit a frame. Names go out in the ANSI code page with
+   their 8.3 name, which on NT is how a host reaches a file whose long name
+   is not ASCII (Windows 9x keeps the accents there too). Answers in conn->payload, like READ_TEXT. */
+static int v9x_handle_find(V9xConnection *conn, DWORD request_id,
+                           const unsigned char *payload, unsigned long length)
+{
+    char path[MAX_PATH + 8];
+    char pattern[MAX_PATH];
+    char search_path[MAX_PATH * 2];
+    WIN32_FIND_DATAA data;
+    HANDLE search;
+    unsigned long offset = 4ul;
+    unsigned long at;
+    DWORD skip;
+    DWORD seen = 0ul;
+    DWORD count = 0ul;
+    DWORD flags = 0ul;
+    DWORD native_error = 0ul;
+    DWORD attributes;
+    if (length < 4ul ||
+        !v9x_tools_string(payload, length, &offset, path, 255ul, 0) ||
+        !v9x_tools_string(payload, length, &offset, pattern, 255ul, 1) ||
+        offset != length) {
+        return v9x_tools_error(conn, request_id, V9X_STATUS_INVALID_PAYLOAD,
+                               ERROR_INVALID_PARAMETER, "invalid find request");
+    }
+    skip = v9x_read_u32(payload);
+    for (at = 0ul; pattern[at] != '\0'; ++at) {
+        if (pattern[at] == '\\' || pattern[at] == '/' || pattern[at] == ':') {
+            return v9x_tools_error(conn, request_id, V9X_STATUS_INVALID_PAYLOAD,
+                                   ERROR_INVALID_NAME, "find pattern contains a path");
+        }
+    }
+    at = (unsigned long)lstrlenA(path);
+    lstrcpyA(search_path, path);
+    if (path[at - 1ul] != '\\' && path[at - 1ul] != '/') lstrcatA(search_path, "\\");
+    lstrcatA(search_path, pattern[0] != '\0' ? pattern : "*");
+    offset = 8ul;
+    search = FindFirstFileA(search_path, &data);
+    if (search == INVALID_HANDLE_VALUE) {
+        /* No match is an empty listing, as long as the directory is there. */
+        native_error = GetLastError();
+        attributes = GetFileAttributesA(path);
+        if ((native_error != ERROR_FILE_NOT_FOUND && native_error != ERROR_NO_MORE_FILES) ||
+            attributes == 0xfffffffful ||
+            (attributes & FILE_ATTRIBUTE_DIRECTORY) == 0ul) {
+            return v9x_tools_error(conn, request_id, v9x_tools_status(native_error),
+                                   native_error, "directory list failed");
+        }
+    } else {
+        do {
+            unsigned long entry = offset;
+            if (data.cFileName[0] == '.' &&
+                (data.cFileName[1] == '\0' ||
+                 (data.cFileName[1] == '.' && data.cFileName[2] == '\0'))) continue;
+            if (seen++ < skip) continue;
+            if (offset + 8ul <= V9X_MAX_PAYLOAD) {
+                v9x_write_u32(conn->payload + offset, data.dwFileAttributes);
+                v9x_write_u32(conn->payload + offset + 4, data.nFileSizeHigh != 0ul ?
+                                                              0xfffffffful : data.nFileSizeLow);
+                offset += 8ul;
+                if (v9x_append_string(conn->payload, V9X_MAX_PAYLOAD, &offset,
+                                      data.cFileName) &&
+                    v9x_append_string(conn->payload, V9X_MAX_PAYLOAD, &offset,
+                                      data.cAlternateFileName)) {
+                    ++count;
+                    continue;
+                }
+            }
+            offset = entry;
+            flags = V9X_FIND_MORE;
+            break;
+        } while (FindNextFileA(search, &data));
+        native_error = GetLastError();
+        FindClose(search);
+        if (flags == 0ul && native_error != ERROR_NO_MORE_FILES) {
+            return v9x_tools_error(conn, request_id, V9X_STATUS_IO_FAILED,
+                                   native_error, "directory enumeration failed");
+        }
+    }
+    v9x_write_u32(conn->payload, count);
+    v9x_write_u32(conn->payload + 4, flags);
+    return v9x_send_frame(conn, V9X_MSG_FILE_FIND_RESPONSE, request_id,
+                          conn->payload, offset);
 }
 
 /* ---- FILE_HASH ------------------------------------------------------ */
@@ -503,6 +702,9 @@ static int v9x_handle_process_list(V9xConnection *conn, DWORD request_id)
         return v9x_tools_error(conn, request_id, V9X_STATUS_UNSUPPORTED_OPERATION,
                                ERROR_CALL_NOT_IMPLEMENTED, "no toolhelp on this Windows");
     }
+    /* A handle kept for an exit code must not make a finished program look
+       alive to a host waiting for it to leave this list. */
+    v9x_detached_reap(conn->machine);
     list = snapshot(TH32CS_SNAPPROCESS, 0ul);
     if (list == INVALID_HANDLE_VALUE) {
         DWORD native_error = GetLastError();
@@ -564,6 +766,7 @@ static int v9x_handle_process_wait(V9xConnection *conn, DWORD request_id,
         flags = 2ul;
     } else {
         flags = 1ul;
+        v9x_detached_check_reuse(conn->machine, pid, process);
         (void)v9x_process_name(pid, name, sizeof(name));
         waited = WaitForSingleObject(process, timeout);
         error = GetLastError();
@@ -943,6 +1146,28 @@ static int v9x_handle_event_note(V9xConnection *conn, DWORD request_id,
                           conn->response, 0ul);
 }
 
+/* The exit code of a detached EXEC child. The process list can lose a
+   program a moment before its handle is signalled, so give a running one a
+   short while before saying so. */
+static int v9x_handle_process_exit(V9xConnection *conn, DWORD request_id,
+                                   const unsigned char *payload, unsigned long length)
+{
+    DWORD pid;
+    DWORD state;
+    DWORD exit_code = 0ul;
+    DWORD started = GetTickCount();
+    if (length != 4ul || (pid = v9x_read_u32(payload)) == 0ul) {
+        return v9x_tools_error(conn, request_id, V9X_STATUS_INVALID_PAYLOAD,
+                               ERROR_INVALID_PARAMETER, "invalid process exit request");
+    }
+    while ((state = v9x_detached_exit(conn->machine, pid, &exit_code)) == V9X_EXIT_RUNNING &&
+           GetTickCount() - started < 1000ul) Sleep(50ul);
+    v9x_write_u32(conn->response, state);
+    v9x_write_u32(conn->response + 4, exit_code);
+    return v9x_send_frame(conn, V9X_MSG_PROCESS_EXIT_RESPONSE, request_id,
+                          conn->response, 8ul);
+}
+
 /* ---- dispatch ------------------------------------------------------- */
 
 int v9x_is_tools_message(unsigned short type)
@@ -950,7 +1175,8 @@ int v9x_is_tools_message(unsigned short type)
     return type == V9X_MSG_FILE_DELETE_REQUEST || type == V9X_MSG_FILE_HASH_REQUEST ||
            type == V9X_MSG_FILE_READ_TEXT_REQUEST ||
            type == V9X_MSG_PROCESS_LIST_REQUEST || type == V9X_MSG_PROCESS_KILL_REQUEST ||
-           type == V9X_MSG_PROCESS_WAIT_REQUEST ||
+           type == V9X_MSG_PROCESS_WAIT_REQUEST || type == V9X_MSG_PROCESS_EXIT_REQUEST ||
+           type == V9X_MSG_FILE_FIND_REQUEST || type == V9X_MSG_FILE_RENAME_REQUEST ||
            type == V9X_MSG_REG_QUERY_REQUEST || type == V9X_MSG_WINDOW_LIST_REQUEST ||
            type == V9X_MSG_EVENT_NOTE_REQUEST || type == V9X_MSG_WINDOW_TEXT_REQUEST ||
            type == V9X_MSG_WINDOW_CLOSE_REQUEST;
@@ -972,6 +1198,12 @@ int v9x_handle_tools_message(V9xConnection *conn, unsigned short type,
         return v9x_handle_process_kill(conn, request_id, payload, length);
     if (type == V9X_MSG_PROCESS_WAIT_REQUEST)
         return v9x_handle_process_wait(conn, request_id, payload, length);
+    if (type == V9X_MSG_PROCESS_EXIT_REQUEST)
+        return v9x_handle_process_exit(conn, request_id, payload, length);
+    if (type == V9X_MSG_FILE_FIND_REQUEST)
+        return v9x_handle_find(conn, request_id, payload, length);
+    if (type == V9X_MSG_FILE_RENAME_REQUEST)
+        return v9x_handle_rename(conn, request_id, payload, length);
     if (type == V9X_MSG_REG_QUERY_REQUEST)
         return v9x_handle_reg_query(conn, request_id, payload, length);
     if (type == V9X_MSG_WINDOW_LIST_REQUEST && length == 0ul)

@@ -8,6 +8,7 @@
 #include "v9xremote/installid.h"
 
 #define V9X_EXEC_POOL_SIZE 4
+#define V9X_DETACHED_MAX 32
 #define V9X_DISCOVERY_OFF 0l
 #define V9X_DISCOVERY_ACTIVE 1l
 #define V9X_DISCOVERY_UNAVAILABLE 2l
@@ -66,6 +67,17 @@ typedef struct V9xExecSlot {
     char directory[260];
 } V9xExecSlot;
 
+/* A detached EXEC child whose exit code a host may ask for later
+   (PROCESS_EXIT). `process` is held only until the exit has been noticed, so
+   a finished program does not linger in Windows; process_id 0 is a free
+   entry. */
+typedef struct V9xDetachedJob {
+    DWORD process_id;
+    HANDLE process;
+    DWORD exit_code;
+    DWORD order;
+} V9xDetachedJob;
+
 /* In-flight upload state, one per connection (was a files.c module static). */
 typedef struct V9xWriteState {
     HANDLE handle;
@@ -86,6 +98,9 @@ typedef struct V9xAgentState {
     volatile WORD winsock_version;
     V9xExecSlot exec_pool[V9X_EXEC_POOL_SIZE];
     CRITICAL_SECTION screenshot_lock;
+    CRITICAL_SECTION detached_lock;
+    V9xDetachedJob detached[V9X_DETACHED_MAX];
+    DWORD detached_order;
     char pending_job[64];
     WORD listen_port;
     char listen_address[16];
@@ -226,6 +241,11 @@ int v9x_execution_cancel(V9xConnection *conn, unsigned long request_id);
 void v9x_execution_disconnect(V9xConnection *conn);
 int v9x_execution_any_active(V9xAgentState *machine);
 int v9x_execution_owned(const V9xConnection *conn);
+void v9x_detached_reap(V9xAgentState *machine);
+DWORD v9x_detached_exit(V9xAgentState *machine, DWORD process_id,
+                        DWORD *exit_code);
+void v9x_detached_check_reuse(V9xAgentState *machine, DWORD process_id,
+                              HANDLE process);
 int v9x_is_file_message(unsigned short type);
 int v9x_handle_file_message(V9xConnection *conn, unsigned short type,
                             unsigned long request_id,

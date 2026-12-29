@@ -467,7 +467,9 @@ function ConvertFrom-V9xListPayload {
 
 # ---- File tools, processes, registry (agent 0.13.0+) -------------------
 # FILE_DELETE 0x0028 (u32 flags: 1 recursive, 2 force; path), FILE_HASH
-# 0x0029 (path), FILE_READ_TEXT 0x002A (u32 tail, u32 max bytes, match, path)
+# 0x0029 (path), FILE_FIND 0x002B and FILE_RENAME 0x002C (agent 0.21.0+, no
+# capability bit: older agents answer UNSUPPORTED_OPERATION, as they do to
+# PROCESS_EXIT 0x0083), FILE_READ_TEXT 0x002A (u32 tail, u32 max bytes, match, path)
 # need V9X_CAP_FILE_TOOLS 0x00040000; PROCESS_LIST 0x0080 / PROCESS_KILL
 # 0x0081 need 0x00080000; REG_QUERY 0x0090 needs 0x00100000.
 
@@ -530,6 +532,53 @@ function ConvertFrom-V9xDeletePayload {
         FilesDeleted = [BitConverter]::ToUInt32($Payload, 0)
         DirectoriesDeleted = [BitConverter]::ToUInt32($Payload, 4)
     }
+}
+
+function New-V9xRenamePayload {
+    param([Parameter(Mandatory = $true)][string]$Path,
+          [Parameter(Mandatory = $true)][string]$NewPath, [switch]$Replace)
+    $bytes = [Collections.Generic.List[byte]]::new()
+    $bytes.AddRange([BitConverter]::GetBytes([uint32][bool]$Replace))
+    Add-V9xString -Bytes $bytes -Value $Path
+    Add-V9xString -Bytes $bytes -Value $NewPath
+    return $bytes.ToArray()
+}
+
+function New-V9xFindPayload {
+    param([Parameter(Mandatory = $true)][string]$Path, [string]$Pattern = '', [uint32]$Skip = 0)
+    $bytes = [Collections.Generic.List[byte]]::new()
+    $bytes.AddRange([BitConverter]::GetBytes($Skip))
+    Add-V9xString -Bytes $bytes -Value $Path
+    Add-V9xString -Bytes $bytes -Value $Pattern
+    return $bytes.ToArray()
+}
+
+# One page of FILE_FIND: Entries, and More when there are further pages.
+function ConvertFrom-V9xFindPayload {
+    param([byte[]]$Payload)
+    if ($Payload.Length -lt 8) { throw 'Truncated FILE_FIND_RESPONSE payload.' }
+    $count = [BitConverter]::ToUInt32($Payload, 0)
+    $flags = [BitConverter]::ToUInt32($Payload, 4)
+    if ($flags -band (-bnot 1)) { throw 'Invalid FILE_FIND_RESPONSE flags.' }
+    $offset = 8
+    $entries = [Collections.Generic.List[object]]::new()
+    for ([uint32]$index = 0; $index -lt $count; ++$index) {
+        if ($offset + 8 -gt $Payload.Length) { throw 'Truncated directory entry.' }
+        $attributes = [BitConverter]::ToUInt32($Payload, $offset)
+        $size = [BitConverter]::ToUInt32($Payload, $offset + 4)
+        $offset += 8
+        $name = Read-V9xAnsiString -Bytes $Payload -Offset ([ref]$offset)
+        $short = Read-V9xAnsiString -Bytes $Payload -Offset ([ref]$offset)
+        $entries.Add([pscustomobject]@{
+            Name = $name
+            Size = $size
+            Attributes = $attributes
+            IsDirectory = [bool]($attributes -band 0x10)
+            ShortName = $short
+        })
+    }
+    if ($offset -ne $Payload.Length) { throw 'Directory listing contains trailing data.' }
+    return [pscustomobject]@{ Entries = $entries.ToArray(); More = [bool]($flags -band 1) }
 }
 
 function ConvertFrom-V9xHashPayload {

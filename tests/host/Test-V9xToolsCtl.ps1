@@ -22,7 +22,7 @@ $server = Start-Job -ArgumentList $port, $protocolScript, $localSha -ScriptBlock
     $ErrorActionPreference = 'Stop'
     . $ProtocolScript
     $allTools = [uint32](0x7f -bor 0x40000 -bor 0x80000 -bor 0x100000 -bor 0x200000 -bor 0x800000)
-    function Send-Hello($Stream, $RequestId, [uint32]$Capabilities) {
+    function Send-Hello($Stream, $RequestId, [uint32]$Capabilities, [string]$Build = 'tools-fixture') {
         $payload = [Collections.Generic.List[byte]]::new()
         $payload.AddRange([BitConverter]::GetBytes([uint16]0x0100))
         $payload.AddRange([BitConverter]::GetBytes([uint16]0))
@@ -31,7 +31,7 @@ $server = Start-Job -ArgumentList $port, $protocolScript, $localSha -ScriptBlock
         $payload.AddRange([BitConverter]::GetBytes([uint32]10))
         $payload.AddRange([BitConverter]::GetBytes([uint16]9869))
         $payload.AddRange([BitConverter]::GetBytes([uint16]0x0101))
-        Add-V9xString -Bytes $payload -Value 'tools-fixture'
+        Add-V9xString -Bytes $payload -Value $Build
         $frame = New-V9xFrameBytes -Type 0x8001 -RequestId $RequestId -Payload $payload.ToArray()
         $Stream.Write($frame, 0, $frame.Length)
     }
@@ -86,7 +86,30 @@ $server = Start-Job -ArgumentList $port, $protocolScript, $localSha -ScriptBlock
               Reply $s $r 0x8028 ([byte[]]((U32 5) + (U32 2))) },
             { param($s)  # note: the en dash arrives as '?', the tab as a space
               $r = Expect-Request $s 0x00A0 (Hex (Str 'Driver test 12 ? VBE fallback'))
-              Reply $s $r 0x80A0 ([byte[]]@()) }
+              Reply $s $r 0x80A0 ([byte[]]@()) },
+            { param($s)  # rename to a bare name, then a move with -Replace
+              $r = Expect-Request $s 0x002C (Hex ((U32 0) + (Str 'C:\DIAG\NOWC.TXT') + (Str 'C:\DIAG\NOWC.OFF')))
+              Reply $s $r 0x802C (U32 0) },
+            { param($s)
+              $r = Expect-Request $s 0x002C (Hex ((U32 1) + (Str 'C:\A.DLL') + (Str 'D:\B\A.DLL')))
+              Reply $s $r 0x802C (U32 1) },
+            { param($s)  # rename refused by the guest
+              $r = Expect-Request $s 0x002C (Hex ((U32 0) + (Str 'C:\A.DLL') + (Str 'C:\B.DLL')))
+              Reply $s $r 0x8fff ([byte[]]((U32 8) + (U32 183) + (Str 'destination exists (use -Replace)'))) },
+            { param($s)  # rename on an unreleased older build: asked, refused
+              $r = Expect-Request $s 0x002C (Hex ((U32 0) + (Str 'C:\A.DLL') + (Str 'C:\B.DLL')))
+              Reply $s $r 0x8fff ([byte[]]((U32 3) + (U32 0) + (Str 'unsupported operation'))) },
+            { param($s)  # list with a wildcard, two pages, one ANSI name
+              $ansi = [byte[]]((U32 0x10) + (U32 0) + [byte[]](4, 0, 0x4D, 0x65, 0x6E, 0xFC) + (Str 'MEN~1'))
+              $r = Expect-Request $s 0x002B (Hex ((U32 0) + (Str 'C:\WINDOWS\SYSTEM') + (Str '*E*')))
+              Reply $s $r 0x802B ([byte[]]((U32 2) + (U32 1) + (U32 0x20) + (U32 7) + (Str 'long name.dll') + (Str 'LONGNA~1.DLL') + $ansi))
+              $r = Expect-Request $s 0x002B (Hex ((U32 2) + (Str 'C:\WINDOWS\SYSTEM') + (Str '*E*')))
+              Reply $s $r 0x802B ([byte[]]((U32 1) + (U32 0) + (U32 0x20) + (U32 9) + (Str 'E.DLL') + (Str ''))) },
+            { param($s)  # the same on an older dev build: FILE_LIST, filtered here
+              $r = Expect-Request $s 0x002B (Hex ((U32 0) + (Str 'C:\') + (Str 'V9X*')))
+              Reply $s $r 0x8fff ([byte[]]((U32 3) + (U32 0) + (Str 'unsupported operation')))
+              $r = Expect-Request $s 0x0021 (Hex (Str 'C:\'))
+              Reply $s $r 0x8021 ([byte[]]((U32 2) + (U32 0x20) + (U32 1) + (Str 'v9xa.dll') + (U32 0x20) + (U32 2) + (Str 'OTHER.DLL'))) }
         )
         foreach ($step in $steps) {
             $client = $listener.AcceptTcpClient()
@@ -98,6 +121,26 @@ $server = Start-Job -ArgumentList $port, $protocolScript, $localSha -ScriptBlock
                 Start-Sleep -Milliseconds 300
             } finally { $client.Dispose() }
         }
+        # A released older agent is known by its build ID: list goes straight
+        # to FILE_LIST, rename is refused before sending.
+        $client = $listener.AcceptTcpClient()
+        try {
+            $stream = $client.GetStream()
+            $hello = Read-V9xFrame -Stream $stream
+            Send-Hello $stream $hello.RequestId $allTools 'v0.20.1'
+            $r = Expect-Request $stream 0x0021 (Hex (Str 'C:\WINDOWS\SYSTEM'))
+            Reply $stream $r 0x8fff ([byte[]]((U32 5) + (U32 122) + (Str 'directory listing too large')))
+            Start-Sleep -Milliseconds 300
+        } finally { $client.Dispose() }
+        $client = $listener.AcceptTcpClient()
+        try {
+            $stream = $client.GetStream()
+            $hello = Read-V9xFrame -Stream $stream
+            Send-Hello $stream $hello.RequestId $allTools 'v0.20.1'
+            Start-Sleep -Milliseconds 750
+            if ($stream.DataAvailable) { throw 'rename was sent to a 0.20.1 agent.' }
+        } finally { $client.Dispose() }
+
         # An agent without the tools: v9xctl must refuse before sending.
         $client = $listener.AcceptTcpClient()
         try {
@@ -197,6 +240,26 @@ try {
     }
     $note = Invoke-FixtureClient @('note', '-Text', ("Driver test 12 " + [char]0x2013 + "`tVBE fallback"))
     if ($note.Text -ne 'Driver test 12 ? VBE fallback') { throw "note result mismatch: $($note | ConvertTo-Json -Compress)" }
+    $renamed = Invoke-FixtureClient @('rename', 'C:/DIAG/NOWC.TXT', '-Destination', 'NOWC.OFF')
+    if ($renamed.Destination -ne 'C:\DIAG\NOWC.OFF' -or $renamed.Replaced) { throw "rename result mismatch: $($renamed | ConvertTo-Json -Compress)" }
+    $moved = Invoke-FixtureClient @('move', '-Path', 'C:\A.DLL', '-Destination', 'D:\B\A.DLL', '-Replace')
+    if (-not $moved.Replaced) { throw "move result mismatch: $($moved | ConvertTo-Json -Compress)" }
+    Invoke-FixtureClient @('rename', 'C:\A.DLL', '-Destination', 'B.DLL') 40 | Out-Null
+    Invoke-FixtureClient @('rename', 'C:\A.DLL', '-Destination', 'B.DLL') 23 | Out-Null
+    $listed = Invoke-FixtureClient @('list', 'C:\WINDOWS\SYSTEM\*E*')
+    if ($listed.Count -ne 3 -or $listed.Entries[0].ShortName -ne 'LONGNA~1.DLL' -or
+        -not $listed.Entries[1].IsDirectory -or $listed.Entries[1].ShortName -ne 'MEN~1' -or
+        $listed.Entries[2].Size -ne 9) { throw "paged list mismatch: $($listed | ConvertTo-Json -Compress -Depth 4)" }
+    $listed = Invoke-FixtureClient @('list', 'C:\', '-Filter', 'V9X*')
+    if ($listed.Count -ne 1 -or $listed.Entries[0].Name -ne 'v9xa.dll') { throw "old-agent list mismatch: $($listed | ConvertTo-Json -Compress -Depth 4)" }
+    Invoke-FixtureClient @('list', 'C:\WINDOWS\SYSTEM') 40 | Out-Null
+    Invoke-FixtureClient @('rename', 'C:\A.DLL', '-Destination', 'B.DLL') 23 | Out-Null
+    # Usage errors, all before connecting.
+    Invoke-FixtureClient @('rename', 'A.DLL', '-Destination', 'B.DLL') 10 | Out-Null
+    Invoke-FixtureClient @('rename', 'C:\A.DLL', '-Destination', 'SUB\B.DLL') 10 | Out-Null
+    Invoke-FixtureClient @('rename', 'C:\*.DLL', '-Destination', 'B.DLL') 10 | Out-Null
+    Invoke-FixtureClient @('list', 'C:\*\X') 10 | Out-Null
+    Invoke-FixtureClient @('list', 'C:\X*', '-Filter', '*.DLL') 10 | Out-Null
     # Usage errors never connect: empty after cleaning, and over 200 characters.
     Invoke-FixtureClient @('note', '-Text', ('x' * 201)) 10 | Out-Null
     Invoke-FixtureClient @('delete', '-Path', 'C:\X') 23 | Out-Null
@@ -219,4 +282,4 @@ try {
     if (Test-Path -LiteralPath $testRoot) { Remove-Item -LiteralPath $testRoot -Recurse -Force }
 }
 
-Write-Output 'PASS: v9xctl delete, hash, cat, ps, kill, reg, note, wait-file (with pre-HELLO retry) and wait-window against protocol fixture'
+Write-Output 'PASS: v9xctl delete, rename, list, hash, cat, ps, kill, reg, note, wait-file (with pre-HELLO retry) and wait-window against protocol fixture'

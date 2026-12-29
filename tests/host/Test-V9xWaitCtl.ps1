@@ -114,6 +114,8 @@ $server = Start-Job -ArgumentList $port, $protocolScript -ScriptBlock {
         $session = Accept-Session $listener $allCaps
         $r = Expect-Request $session.Stream 0x0080 ''
         Reply $session.Stream $r 0x8080 (Processes @(, $agent))
+        $r = Expect-Request $session.Stream 0x0083 (Hex (U32 0x2000))
+        Reply $session.Stream $r 0x8083 ([byte[]]((U32 0) + (U32 0)))
         Start-Sleep -Milliseconds 300
         $session.Client.Dispose()
 
@@ -152,17 +154,25 @@ $server = Start-Job -ArgumentList $port, $protocolScript -ScriptBlock {
         $session.Client.Dispose()
 
         # exec -WaitForExit on an agent that reports the pid: options 0x0003.
+        # The program's exit code 3 is reported, and only an explicit
+        # -ExpectedExitCode is held against it; an agent that does not know
+        # the message leaves the exit code null.
         $execHex = Hex ([byte[]](0, 0) + [BitConverter]::GetBytes([uint16]3) + (U32 60000) + (U32 262144) +
                         (U32 262144) + (Str 'C:\BENCH\BENCH.EXE') + (Str '') + (Str ''))
-        $session = Accept-Session $listener $allCaps
-        $r = Expect-Request $session.Stream 0x0010 $execHex
-        Exec-Reply $session.Stream $r $true
-        $r = Expect-Request $session.Stream 0x0080 ''
-        Reply $session.Stream $r 0x8080 (Processes @($agent, $bench))
-        $r = Expect-Request $session.Stream 0x0080 ''
-        Reply $session.Stream $r 0x8080 (Processes @(, $agent))
-        Start-Sleep -Milliseconds 300
-        $session.Client.Dispose()
+        foreach ($known in @($true, $true, $false)) {
+            $session = Accept-Session $listener $allCaps
+            $r = Expect-Request $session.Stream 0x0010 $execHex
+            Exec-Reply $session.Stream $r $true
+            $r = Expect-Request $session.Stream 0x0080 ''
+            Reply $session.Stream $r 0x8080 (Processes @($agent, $bench))
+            $r = Expect-Request $session.Stream 0x0080 ''
+            Reply $session.Stream $r 0x8080 (Processes @(, $agent))
+            $r = Expect-Request $session.Stream 0x0083 (Hex (U32 0x3000))
+            if ($known) { Reply $session.Stream $r 0x8083 ([byte[]]((U32 2) + (U32 3))) }
+            else { Reply $session.Stream $r 0x8fff ([byte[]]((U32 3) + (U32 0) + (Str 'unsupported operation'))) }
+            Start-Sleep -Milliseconds 300
+            $session.Client.Dispose()
+        }
 
         # ... and on a 0.13 agent: plain detach, then wait on the image name.
         $session = Accept-Session $listener ([uint32]($allCaps -band (-bnot 0x400000)))
@@ -210,11 +220,15 @@ try {
     $followed = @(Invoke-FixtureClient @('cat', '-Path', 'C:\B.LOG', '-Follow', '-Until', 'done', '-WaitSeconds', '20') -Raw)
     if (($followed -join '|') -ne 'line three|DONE') { throw "cat -Follow printed '$($followed -join '|')'." }
     $exec = Invoke-FixtureClient @('exec', '-Application', 'C:\BENCH\BENCH.EXE', '-WaitForExit', '-WaitSeconds', '30')
-    if ($exec.Pid -ne 0x3000 -or -not $exec.WaitedForExit -or -not $exec.WasRunning -or -not $exec.Detached) {
+    if ($exec.Pid -ne 0x3000 -or -not $exec.WaitedForExit -or -not $exec.WasRunning -or -not $exec.Detached -or
+        $exec.ExitCode -ne 3 -or -not $exec.Success) {
         throw "exec -WaitForExit result mismatch: $($exec | ConvertTo-Json -Compress)"
     }
+    Invoke-FixtureClient @('exec', '-Application', 'C:\BENCH\BENCH.EXE', '-WaitForExit', '-ExpectedExitCode', '0') 31 | Out-Null
+    $unknown = Invoke-FixtureClient @('exec', '-Application', 'C:\BENCH\BENCH.EXE', '-WaitForExit', '-ExpectedExitCode', '0')
+    if ($null -ne $unknown.ExitCode -or -not $unknown.Success) { throw "unknown exit code mismatch: $($unknown | ConvertTo-Json -Compress)" }
     $old = Invoke-FixtureClient @('exec', '-Application', 'C:\BENCH\BENCH.EXE', '-WaitForExit', '-WaitSeconds', '30')
-    if ($null -ne $old.Pid -or -not $old.WaitedForExit -or -not $old.WasRunning) {
+    if ($null -ne $old.Pid -or $null -ne $old.ExitCode -or -not $old.WaitedForExit -or -not $old.WasRunning) {
         throw "exec -WaitForExit (no pid) result mismatch: $($old | ConvertTo-Json -Compress)"
     }
     Invoke-FixtureClient @('wait-process', '-WaitSeconds', '10') 10 | Out-Null
