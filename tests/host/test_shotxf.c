@@ -233,6 +233,40 @@ static int dump(const char *dir)
     return 0;
 }
 
+/* Strips made from only the source rows they name, stacked, equal the whole
+   image v9x_shotxf_apply makes. Returns 0, or a code naming what differed. */
+static int strips_match(int pattern, v9x_u32 flags, v9x_u32 rx, v9x_u32 ry,
+                        v9x_u32 rw, v9x_u32 rh, v9x_u32 scale, v9x_u32 per_strip)
+{
+    static v9x_u8 whole[W * H * 3ul];
+    static v9x_u8 part[SRC_BYTES];
+    v9x_u32 length, ow, oh, bits, first, rows;
+    v9x_u32 source_stride = (W * 3ul + 3ul) & ~3ul;
+    v9x_u32 part_stride = (rw * 3ul + 3ul) & ~3ul;
+
+    if (run(pattern, flags, rx, ry, rw, rh, scale, &length, &ow, &oh, &bits) !=
+        V9X_SHOTXF_OK || !decode(output, length, &ow, &oh)) return 1;
+    memcpy(whole, decoded, ow * oh * 3ul);
+    for (first = 0ul; first < oh; first += rows) {
+        v9x_u32 source_first, source_rows, y, sw, sh;
+        rows = per_strip < oh - first ? per_strip : oh - first;
+        v9x_shotxf_strip_source(rh, oh, first, rows, &source_first, &source_rows);
+        if (source_first + source_rows > rh) return 2;
+        memset(part, 0xAA, sizeof(part));
+        for (y = 0ul; y < source_rows; ++y) {
+            memcpy(part + (source_rows - 1ul - y) * part_stride,
+                   source + 54ul + (H - 1ul - (ry + source_first + y)) * source_stride + rx * 3ul,
+                   rw * 3ul);
+        }
+        if (v9x_shotxf_strip(part, source_first, source_rows, rw, rh, ow, oh,
+                             first, rows, flags, output, OUT_CAP, work, WORK_CAP,
+                             &length, &bits) != V9X_SHOTXF_OK) return 3;
+        if (!decode(output, length, &sw, &sh) || sw != ow || sh != rows) return 4;
+        if (memcmp(decoded, whole + first * ow * 3ul, rows * ow * 3ul) != 0) return 5;
+    }
+    return 0;
+}
+
 int main(int argc, char **argv)
 {
     V9xShotOptions options;
@@ -332,5 +366,29 @@ int main(int argc, char **argv)
     }
 
     printf("shotxf tests passed\n");
+    /* Strips: every packing, crops, scales and strip heights. */
+    {
+        static const v9x_u32 flag_sets[3] = {0ul, V9X_SHOT_COMPACT, V9X_SHOT_GRAY};
+        v9x_u32 per_strip, f;
+        int pattern;
+        for (pattern = 0; pattern < 3; ++pattern) {
+            for (f = 0ul; f < 3ul; ++f) {
+                for (per_strip = 1ul; per_strip <= H; ++per_strip) {
+                    if (strips_match(pattern, flag_sets[f], 0ul, 0ul, W, H, 100ul, per_strip)) return 33;
+                    if (strips_match(pattern, flag_sets[f], 5ul, 4ul, 21ul, 17ul, 100ul, per_strip)) return 34;
+                    if (strips_match(pattern, flag_sets[f], 3ul, 2ul, 30ul, 19ul, 37ul, per_strip)) return 35;
+                    if (strips_match(pattern, flag_sets[f], 0ul, 0ul, W, H, 1ul, per_strip)) return 36;
+                }
+            }
+        }
+        /* A strip in any form fits a frame, down to one row of the widest screen. */
+        for (f = 1ul; f <= 4096ul; ++f) {
+            v9x_u32 n = v9x_shotxf_strip_rows(f, 100ul);
+            if (n == 0ul || n > V9X_SHOT_STRIP_SOURCE_ROWS) return 37;
+            if (54ul + ((f * 3ul + 3ul) & ~3ul) * n > V9X_SHOT_STRIP_MAX) return 38;
+        }
+        if (v9x_shotxf_strip(source + 54, 0ul, H, W, H, W, H, 0ul, H, 0ul, output,
+                             100ul, work, WORK_CAP, &length, &bits) != V9X_SHOTXF_NO_ROOM) return 39;
+    }
     return 0;
 }

@@ -83,4 +83,33 @@ v9x_u16 v9x_shotxf_apply(const v9x_u8 *source, v9x_u32 source_length,
                          v9x_u32 *output_width, v9x_u32 *output_height,
                          v9x_u32 *output_bits);
 
+/*
+ * Strips: the same image made a few rows at a time, for SCREENSHOT_STREAM
+ * (docs/design.md 8.7). Each strip is a complete BMP of its rows, packed on its own,
+ * and stacking the strips gives exactly the pixels v9x_shotxf_apply would.
+ * A slow machine then never holds a whole frame: 1.4 MB at 800x600 is more
+ * than a 5 MB PC can keep in memory without paging.
+ */
+#define V9X_SHOT_STRIP_MAX 65000ul       /* largest strip BMP, below V9X_MAX_PAYLOAD */
+#define V9X_SHOT_STRIP_SOURCE_ROWS 32ul  /* screen rows read at once, about */
+
+/* Output rows per strip. */
+v9x_u32 v9x_shotxf_strip_rows(v9x_u32 output_width, v9x_u32 scale_percent);
+
+/* The region rows a strip is made from. */
+void v9x_shotxf_strip_source(v9x_u32 region_height, v9x_u32 output_height,
+                             v9x_u32 first_row, v9x_u32 rows,
+                             v9x_u32 *source_first, v9x_u32 *source_rows);
+
+/* Make one strip. `pixels` holds exactly the rows strip_source named, as wide
+   as the region, 24-bit bottom-up with DWORD-aligned rows. */
+v9x_u16 v9x_shotxf_strip(const v9x_u8 *pixels, v9x_u32 source_first,
+                         v9x_u32 source_rows,
+                         v9x_u32 region_width, v9x_u32 region_height,
+                         v9x_u32 output_width, v9x_u32 output_height,
+                         v9x_u32 first_row, v9x_u32 rows, v9x_u32 flags,
+                         v9x_u8 *output, v9x_u32 output_capacity,
+                         v9x_u8 *work, v9x_u32 work_capacity,
+                         v9x_u32 *output_length, v9x_u32 *output_bits);
+
 #endif

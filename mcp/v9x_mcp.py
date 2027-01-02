@@ -83,6 +83,9 @@ MSG_RESET = 0x0043
 MSG_RESET_ACCEPTED = 0x8043
 MSG_SCREENSHOT = 0x0050
 MSG_SCREENSHOT_RESPONSE = 0x8050
+MSG_SCREENSHOT_STREAM = 0x0051
+MSG_SCREENSHOT_STRIP = 0x9051
+MSG_SCREENSHOT_COMPLETE = 0x8051
 MSG_INPUT = 0x0060
 MSG_INPUT_RESPONSE = 0x8060
 MSG_INVENTORY = 0x0070
@@ -977,6 +980,33 @@ def decode_bmp(data):
     return width, rows, ordered(stored)
 
 
+def join_strips(strips, width, height):
+    """Stack SCREENSHOT_STRIP payloads (u32 first row, u32 rows, a BMP) into one
+    24-bit BMP, the form the rest of the screenshot code reads."""
+    stored = []
+    for strip in strips:
+        if len(strip) < 62:
+            raise V9xError("truncated screenshot strip")
+        first, count = struct.unpack_from("<II", strip, 0)
+        strip_width, strip_height, rows = decode_bmp(strip[8:])
+        if first != len(stored) or strip_width != width or strip_height != count:
+            raise V9xError("screenshot strip at row %d does not follow row %d" % (first, len(stored)))
+        stored.extend(rows)
+    if len(stored) != height:
+        raise V9xError("screenshot strips cover %d of %d rows" % (len(stored), height))
+    pad = b"\x00" * (((width * 3 + 3) & ~3) - width * 3)
+    body = bytearray()
+    for row in reversed(stored):
+        bgr = bytearray(row)
+        bgr[0::3], bgr[2::3] = row[2::3], row[0::3]
+        body += bgr + pad
+    return (
+        struct.pack("<2sIHHI", b"BM", 54 + len(body), 0, 0, 54)
+        + struct.pack("<IiiHHIIiiII", 40, width, height, 1, 24, 0, len(body), 2835, 2835, 0, 0)
+        + bytes(body)
+    )
+
+
 def plan_shot(screen_width, screen_height, region=None, scale_percent=100):
     """The agent's region/size resolution (shotxf.c v9x_shotxf_plan):
     returns (x, y, w, h, out_w, out_h)."""
@@ -1322,11 +1352,15 @@ class V9xClient:
         _, _, _, answer = self.expect((response_type,))
         return answer
 
+    def released_before(self, version):
+        """True for a released build id ("v0.20.1") older than version."""
+        released = re.match(r"^v(\d+)\.(\d+)\.(\d+)$", self.hello["build_id"])
+        return bool(released) and tuple(int(part) for part in released.groups()) < version
+
     def new_request(self, msg_type, payload, response_type):
         """A 0.21.0+ request, or None when the agent lacks it. A released
         build id says so without a round trip."""
-        released = re.match(r"^v(\d+)\.(\d+)\.(\d+)$", self.hello["build_id"])
-        if released and tuple(int(part) for part in released.groups()) < (0, 21, 0):
+        if self.released_before((0, 21, 0)):
             return None
         self.next_id()
         self.send(msg_type, payload)
@@ -1940,27 +1974,10 @@ class V9xClient:
         boot, agent_bytes = struct.unpack("<II", payload)
         return {"boot_counter": boot, "agent_size": agent_bytes}
 
-    def screenshot(self, guest_path=DEFAULT_SCREENSHOT, region=None, scale_percent=100,
-                   gray=False, window=None):
-        """Capture; returns (metadata, bmp). An 0.13.0+ agent crops, scales
-        and packs the image itself (always losslessly 8-bit/RLE8 when it can);
-        for an older one metadata["host_shape"] tells screenshot_content to do
-        it after the download."""
-        self.require(CAP_SCREENSHOT, "screenshot")
-        if window:
-            region = self.window_region(window)
-        x, y, w, h, out_w, out_h = plan_shot(
-            self.hello.get("screen_width", 0), self.hello.get("screen_height", 0),
-            region, scale_percent)
-        shaping = bool(region) or scale_percent < 100 or gray
-        guest_shapes = bool(self.hello["capabilities"] & CAP_SCREENSHOT_OPTIONS)
-        payload = encode_string(guest_path)
-        if guest_shapes:
-            flags = SHOT_COMPACT | (SHOT_GRAY if gray else 0)
-            payload += struct.pack("<6I", flags, x, y, w if region else 0,
-                                   h if region else 0, scale_percent)
+    def screenshot_file(self, guest_path, options):
+        """SCREENSHOT_REQUEST: the agent writes a BMP, which is then downloaded."""
         self.next_id()
-        self.send(MSG_SCREENSHOT, payload)
+        self.send(MSG_SCREENSHOT, encode_string(guest_path) + options)
         old_timeout = self.timeout
         self.sock.settimeout(max(old_timeout, 60.0))
         try:
@@ -1976,6 +1993,67 @@ class V9xClient:
             self.sock.settimeout(old_timeout)
         if len(data) != file_bytes or (zlib.crc32(data) & 0xFFFFFFFF) != crc:
             raise V9xError("screenshot download does not match capture metadata")
+        return width, height, bpp, file_bytes, data, path
+
+    def screenshot_strips(self, options):
+        """SCREENSHOT_STREAM_REQUEST: the picture arrives as it is read, or
+        None when the agent lacks the message (releases up to 0.21.0)."""
+        if self.released_before((0, 21, 1)):
+            return None
+        self.next_id()
+        self.send(MSG_SCREENSHOT_STREAM, options)
+        old_timeout = self.timeout
+        self.sock.settimeout(max(old_timeout, 60.0))
+        strips, crc = [], 0
+        try:
+            while True:
+                try:
+                    _, kind, _, payload = self.expect((MSG_SCREENSHOT_STRIP, MSG_SCREENSHOT_COMPLETE))
+                except V9xGuestError as error:
+                    if error.status != STATUS_UNSUPPORTED_OPERATION:
+                        raise
+                    return None
+                if kind == MSG_SCREENSHOT_COMPLETE:
+                    break
+                strips.append(payload)
+                crc = zlib.crc32(payload, crc)
+        finally:
+            self.sock.settimeout(old_timeout)
+        if len(payload) != 24:
+            raise V9xError("invalid SCREENSHOT_COMPLETE")
+        width, height, bpp, count, total, sent_crc = struct.unpack("<6I", payload)
+        if count != len(strips) or total != sum(map(len, strips)) or sent_crc != crc & 0xFFFFFFFF:
+            raise V9xError("screenshot strips do not match the count, size or CRC32 the guest sent")
+        return width, height, bpp, total, join_strips(strips, width, height)
+
+    def screenshot(self, guest_path=DEFAULT_SCREENSHOT, region=None, scale_percent=100,
+                   gray=False, window=None):
+        """Capture; returns (metadata, bmp). An 0.13.0+ agent crops, scales
+        and packs the image itself (always losslessly 8-bit/RLE8 when it can);
+        for an older one metadata["host_shape"] tells screenshot_content to do
+        it after the download."""
+        self.require(CAP_SCREENSHOT, "screenshot")
+        if window:
+            region = self.window_region(window)
+        x, y, w, h, out_w, out_h = plan_shot(
+            self.hello.get("screen_width", 0), self.hello.get("screen_height", 0),
+            region, scale_percent)
+        shaping = bool(region) or scale_percent < 100 or gray
+        guest_shapes = bool(self.hello["capabilities"] & CAP_SCREENSHOT_OPTIONS)
+        options = struct.pack(
+            "<6I", SHOT_COMPACT | (SHOT_GRAY if gray else 0), x, y,
+            w if region else 0, h if region else 0, scale_percent)
+        # A caller that names a guest path wants the file. Every agent with the
+        # stream also shapes, so others are not asked.
+        streamed = None
+        if guest_shapes and guest_path == DEFAULT_SCREENSHOT:
+            streamed = self.screenshot_strips(options)
+        if streamed:
+            width, height, bpp, file_bytes, data = streamed
+            path = ""
+        else:
+            width, height, bpp, file_bytes, data, path = self.screenshot_file(
+                guest_path, options if guest_shapes else b"")
         metadata = {
             "width": width,
             "height": height,

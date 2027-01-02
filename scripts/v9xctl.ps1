@@ -1383,6 +1383,73 @@ function ConvertTo-V9xShapedBitmap {
     return $result
 }
 
+# SCREENSHOT_STREAM: each strip is a BMP of a few rows; draw them into one
+# picture and save it in the format the destination's extension names.
+function Receive-V9xScreenshotStrips {
+    param([IO.Stream]$Stream, [uint32]$RequestId, [uint32[]]$Options, [string]$Destination)
+    $payload = [Collections.Generic.List[byte]]::new()
+    foreach ($value in $Options) { $payload.AddRange([BitConverter]::GetBytes([uint32]$value)) }
+    $bytes = New-V9xFrameBytes -Type 0x0051 -RequestId $RequestId -Payload $payload.ToArray()
+    $Stream.Write($bytes, 0, $bytes.Length)
+    $strips = [Collections.Generic.List[byte[]]]::new()
+    [uint32]$total = 0
+    [uint32]$crc = [uint32]::MaxValue
+    while ($true) {
+        $frame = Read-V9xOperationFrame -Stream $Stream -RequestId $RequestId `
+            -ExpectedTypes 0x9051, 0x8051 -GuestErrorExitCode 43
+        if ($frame.Type -eq 0x8051) { break }
+        if ($frame.Payload.Length -lt 62) { throw 'Truncated screenshot strip.' }
+        $crc = Update-V9xCrc32 -Crc $crc -Bytes $frame.Payload -Offset 0 -Count $frame.Payload.Length
+        $total = [uint32]($total + $frame.Payload.Length)
+        $strips.Add($frame.Payload)
+    }
+    if ($frame.Payload.Length -ne 24) { throw 'Invalid SCREENSHOT_COMPLETE payload.' }
+    $summary = @(0..5 | ForEach-Object { [BitConverter]::ToUInt32($frame.Payload, $_ * 4) })
+    [uint32]$actualCrc = $crc -bxor [uint32]::MaxValue
+    if ($summary[3] -ne $strips.Count -or $summary[4] -ne $total -or $summary[5] -ne $actualCrc) {
+        $exception = [InvalidDataException]::new('Screenshot strips do not match the count, size or CRC32 the guest sent.')
+        $exception.Data['V9xExitCode'] = 40
+        throw $exception
+    }
+    Add-Type -AssemblyName System.Drawing
+    $formatMap = @{
+        '.png' = 'Png'; '.jpg' = 'Jpeg'; '.jpeg' = 'Jpeg'; '.gif' = 'Gif'
+        '.tif' = 'Tiff'; '.tiff' = 'Tiff'
+    }
+    $extension = [IO.Path]::GetExtension($Destination).ToLowerInvariant()
+    $format = if ($formatMap.ContainsKey($extension)) { $formatMap[$extension] } else { 'Bmp' }
+    $picture = [Drawing.Bitmap]::new([int]$summary[0], [int]$summary[1],
+        [Drawing.Imaging.PixelFormat]::Format24bppRgb)
+    try {
+        $graphics = [Drawing.Graphics]::FromImage($picture)
+        try {
+            $graphics.CompositingMode = [Drawing.Drawing2D.CompositingMode]::SourceCopy
+            $nextRow = 0
+            foreach ($strip in $strips) {
+                $firstRow = [BitConverter]::ToUInt32($strip, 0)
+                $rows = [BitConverter]::ToUInt32($strip, 4)
+                $memory = [IO.MemoryStream]::new($strip, 8, $strip.Length - 8, $false)
+                $part = [Drawing.Image]::FromStream($memory)
+                try {
+                    if ($firstRow -ne $nextRow -or $part.Height -ne $rows -or $part.Width -ne $picture.Width) {
+                        throw "Screenshot strip at row $firstRow does not follow row $nextRow."
+                    }
+                    # A rectangle in pixels: without one the BMP's own dpi scales it.
+                    $graphics.DrawImage($part, [Drawing.Rectangle]::new(0, [int]$firstRow, $part.Width, $part.Height),
+                        0, 0, $part.Width, $part.Height, [Drawing.GraphicsUnit]::Pixel)
+                } finally { $part.Dispose(); $memory.Dispose() }
+                $nextRow += $rows
+            }
+            if ($nextRow -ne $picture.Height) { throw "Screenshot strips cover $nextRow of $($picture.Height) rows." }
+        } finally { $graphics.Dispose() }
+        $picture.Save($Destination, [Drawing.Imaging.ImageFormat]::$format)
+    } finally { $picture.Dispose() }
+    return [pscustomobject]@{
+        Width = $summary[0]; Height = $summary[1]; SourceBitsPerPixel = $summary[2]
+        Strips = $summary[3]; Bytes = $total; Crc32 = $actualCrc; Format = $format.ToLowerInvariant()
+    }
+}
+
 # The common result fields followed by a verb's own, as one object.
 function Join-V9xResult {
     param([Collections.IDictionary]$First, [Collections.IDictionary]$Second)
@@ -2509,67 +2576,95 @@ try {
             $optionH = if ($Region -ne '') { $regionH } else { [uint32]0 }
             $shotOptions = [uint32[]]@($flags, $regionX, $regionY, $optionW, $optionH, $scalePercent)
         }
-        $bytes = New-V9xFrameBytes -Type 0x0050 -RequestId $requestId `
-            -Payload (New-V9xScreenshotPayload -Path $guestScreenshot -Options $shotOptions)
-        $stream.Write($bytes, 0, $bytes.Length)
-        $frame = Read-V9xOperationFrame -Stream $stream -RequestId $requestId `
-            -ExpectedTypes 0x8050 -GuestErrorExitCode 43
-        $capture = ConvertFrom-V9xScreenshotPayload -Payload $frame.Payload
-        $formatMap = @{
-            '.png' = 'Png'; '.jpg' = 'Jpeg'; '.jpeg' = 'Jpeg'; '.gif' = 'Gif'
-            '.tif' = 'Tiff'; '.tiff' = 'Tiff'
-        }
-        $outExtension = [IO.Path]::GetExtension($Destination).ToLowerInvariant()
-        $convertTo = if ($formatMap.ContainsKey($outExtension)) { $formatMap[$outExtension] } else { $null }
-        $hostShapes = $shaping -and -not $guestShapes
-        if ($hostShapes -and -not $convertTo) { $convertTo = 'Bmp' }
-        $localTarget = if ($convertTo) {
-            Join-Path ([IO.Path]::GetTempPath()) ("v9x-screenshot-{0}.bmp" -f ([Guid]::NewGuid().ToString('N')))
-        } else { $Destination }
-        ++$requestId
-        try {
-            $transfer = Invoke-V9xGetInternal -Stream $stream -RequestId ([ref]$requestId) `
-                -GuestPath $capture.GuestPath -LocalPath $localTarget
-            if ($transfer.Size -ne $capture.FileBytes -or $transfer.Crc32 -ne $capture.Crc32) {
-                $exception = [InvalidDataException]::new(
-                    'Downloaded screenshot metadata does not match the capture response.')
-                $exception.Data['V9xExitCode'] = 40
-                throw $exception
+        # SCREENSHOT_STREAM sends the picture as the agent reads it, with no
+        # file in the guest. A caller that names a guest path wants that file,
+        # and every agent with the stream also shapes; releases up to 0.21.0
+        # lack it, and any other build is asked.
+        $capture = $null
+        if ($guestShapes -and [string]::IsNullOrWhiteSpace($RemotePath) -and
+            -not (Test-V9xAgentBefore '0.21.1')) {
+            try {
+                $capture = Receive-V9xScreenshotStrips -Stream $stream -RequestId $requestId `
+                    -Options $shotOptions -Destination $Destination
+            } catch {
+                if ($_.Exception.Data['V9xStatus'] -ne 3) { throw }
             }
-            if ($convertTo) {
-                try {
-                    Add-Type -AssemblyName System.Drawing
-                    $sourceImage = [Drawing.Image]::FromFile($localTarget)
-                    try {
-                        $bitmap = if ($hostShapes) {
-                            ConvertTo-V9xShapedBitmap -Image $sourceImage -X $regionX -Y $regionY `
-                                -Width $regionW -Height $regionH -ScalePercent $scalePercent -Gray:$Gray
-                        } else { [Drawing.Bitmap]::new($sourceImage) }
-                        try {
-                            $imageFormat = [Drawing.Imaging.ImageFormat]::$convertTo
-                            $bitmap.Save($Destination, $imageFormat)
-                        } finally { $bitmap.Dispose() }
-                    } finally { $sourceImage.Dispose() }
-                } catch {
+            ++$requestId
+        }
+        if ($null -ne $capture) {
+            $result = [pscustomobject]@{
+                Success = $true; RequestId = [uint32]($requestId - 1); AgentBuild = $hello.BuildId
+                GuestPath = ''
+                Destination = (Resolve-Path -LiteralPath $Destination).Path
+                Format = $capture.Format
+                Width = $capture.Width; Height = $capture.Height
+                SourceBitsPerPixel = $capture.SourceBitsPerPixel; Bytes = $capture.Bytes
+                Crc32 = ('{0:X8}' -f $capture.Crc32); Strips = $capture.Strips
+            }
+            $hostShapes = $false
+        } else {
+            $bytes = New-V9xFrameBytes -Type 0x0050 -RequestId $requestId `
+                -Payload (New-V9xScreenshotPayload -Path $guestScreenshot -Options $shotOptions)
+            $stream.Write($bytes, 0, $bytes.Length)
+            $frame = Read-V9xOperationFrame -Stream $stream -RequestId $requestId `
+                -ExpectedTypes 0x8050 -GuestErrorExitCode 43
+            $capture = ConvertFrom-V9xScreenshotPayload -Payload $frame.Payload
+            $formatMap = @{
+                '.png' = 'Png'; '.jpg' = 'Jpeg'; '.jpeg' = 'Jpeg'; '.gif' = 'Gif'
+                '.tif' = 'Tiff'; '.tiff' = 'Tiff'
+            }
+            $outExtension = [IO.Path]::GetExtension($Destination).ToLowerInvariant()
+            $convertTo = if ($formatMap.ContainsKey($outExtension)) { $formatMap[$outExtension] } else { $null }
+            $hostShapes = $shaping -and -not $guestShapes
+            if ($hostShapes -and -not $convertTo) { $convertTo = 'Bmp' }
+            $localTarget = if ($convertTo) {
+                Join-Path ([IO.Path]::GetTempPath()) ("v9x-screenshot-{0}.bmp" -f ([Guid]::NewGuid().ToString('N')))
+            } else { $Destination }
+            ++$requestId
+            try {
+                $transfer = Invoke-V9xGetInternal -Stream $stream -RequestId ([ref]$requestId) `
+                    -GuestPath $capture.GuestPath -LocalPath $localTarget
+                if ($transfer.Size -ne $capture.FileBytes -or $transfer.Crc32 -ne $capture.Crc32) {
                     $exception = [InvalidDataException]::new(
-                        "Failed to convert screenshot BMP to $convertTo`: $($_.Exception.Message)")
+                        'Downloaded screenshot metadata does not match the capture response.')
                     $exception.Data['V9xExitCode'] = 40
                     throw $exception
                 }
+                if ($convertTo) {
+                    try {
+                        Add-Type -AssemblyName System.Drawing
+                        $sourceImage = [Drawing.Image]::FromFile($localTarget)
+                        try {
+                            $bitmap = if ($hostShapes) {
+                                ConvertTo-V9xShapedBitmap -Image $sourceImage -X $regionX -Y $regionY `
+                                    -Width $regionW -Height $regionH -ScalePercent $scalePercent -Gray:$Gray
+                            } else { [Drawing.Bitmap]::new($sourceImage) }
+                            try {
+                                $imageFormat = [Drawing.Imaging.ImageFormat]::$convertTo
+                                $bitmap.Save($Destination, $imageFormat)
+                            } finally { $bitmap.Dispose() }
+                        } finally { $sourceImage.Dispose() }
+                    } catch {
+                        $exception = [InvalidDataException]::new(
+                            "Failed to convert screenshot BMP to $convertTo`: $($_.Exception.Message)")
+                        $exception.Data['V9xExitCode'] = 40
+                        throw $exception
+                    }
+                }
+            } finally {
+                if ($convertTo -and (Test-Path -LiteralPath $localTarget)) {
+                    Remove-Item -LiteralPath $localTarget -Force -ErrorAction SilentlyContinue
+                }
             }
-        } finally {
-            if ($convertTo -and (Test-Path -LiteralPath $localTarget)) {
-                Remove-Item -LiteralPath $localTarget -Force -ErrorAction SilentlyContinue
+            $result = [pscustomobject]@{
+                Success = $true; RequestId = [uint32]($requestId - 1); AgentBuild = $hello.BuildId
+                GuestPath = $capture.GuestPath
+                Destination = if ($convertTo) { (Resolve-Path -LiteralPath $Destination).Path } else { $transfer.Destination }
+                Format = if ($convertTo) { $convertTo.ToLowerInvariant() } else { 'bmp' }
+                Width = $capture.Width; Height = $capture.Height
+                SourceBitsPerPixel = $capture.SourceBitsPerPixel; Bytes = $capture.FileBytes
+                Crc32 = ('{0:X8}' -f $capture.Crc32)
             }
-        }
-        $result = [pscustomobject]@{
-            Success = $true; RequestId = [uint32]($requestId - 1); AgentBuild = $hello.BuildId
-            GuestPath = $capture.GuestPath
-            Destination = if ($convertTo) { (Resolve-Path -LiteralPath $Destination).Path } else { $transfer.Destination }
-            Format = if ($convertTo) { $convertTo.ToLowerInvariant() } else { 'bmp' }
-            Width = $capture.Width; Height = $capture.Height
-            SourceBitsPerPixel = $capture.SourceBitsPerPixel; Bytes = $capture.FileBytes
-            Crc32 = ('{0:X8}' -f $capture.Crc32)
         }
         if ($shaping) {
             # Map an image point back to the screen for input:

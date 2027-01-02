@@ -508,6 +508,15 @@ Proposed implementation:
 
 The returned metadata should include source width, height, guest-reported bpp, captured BMP format, and Win32 error on failure.
 
+With `SCREENSHOT_STREAM_REQUEST` (no capability bit; see protocol.md) the
+picture can also come back as it is read, with no file in the guest. The request is the 24-byte options
+block; each `SCREENSHOT_STRIP` is `u32` first row, `u32` rows and a complete BMP
+of those rows, top strip first; `SCREENSHOT_COMPLETE` is `u32` width, height,
+screen bits per pixel, strip count, total strip payload bytes and their CRC32.
+A failure is an `ERROR_RESPONSE`, which may follow some strips. The agent allows
+15 s per strip rather than a limit on the whole capture. Moving things can
+differ between strips.
+
 A broken display driver can hang or fault during GDI capture. Therefore screenshot failure must not replace serial checkpoint evaluation, and the host should invoke it only after the agent has responded to a fresh `PING`.
 
 ### 8.8 Logging
@@ -633,6 +642,9 @@ Proposed request/response groups:
 
 0x0050 SCREENSHOT_REQUEST
 0x8050 SCREENSHOT_RESPONSE
+0x0051 SCREENSHOT_STREAM_REQUEST
+0x9051 SCREENSHOT_STRIP
+0x8051 SCREENSHOT_COMPLETE
 
 0x0060 REG_GET_REQUEST
 0x8060 REG_GET_RESPONSE
