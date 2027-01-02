@@ -143,22 +143,35 @@ static void v9x_bmp_header(v9x_u8 *out, v9x_u32 width, v9x_u32 height,
     v9x_put32(out + 50, colours);
 }
 
-/* Crop and box-scale the source into a 24-bit bottom-up BMP in `out`. */
+/* Crop and box-scale the source into a 24-bit bottom-up BMP in `out`: output
+   rows first_row .. first_row + rows - 1 of a region that scales to ow x oh.
+   `pixels` may hold only the source rows those need: rx and ry are then the
+   region's corner relative to it, and ry may be negative (modulo 2^32). */
 static void v9x_shotxf_resample(const v9x_u8 *pixels, v9x_u32 source_height,
                                 v9x_u32 source_stride,
                                 v9x_u32 rx, v9x_u32 ry, v9x_u32 rw, v9x_u32 rh,
-                                v9x_u8 *out, v9x_u32 ow, v9x_u32 oh)
+                                v9x_u8 *out, v9x_u32 ow, v9x_u32 oh,
+                                v9x_u32 first_row, v9x_u32 rows)
 {
     v9x_u32 stride = v9x_stride24(ow);
     v9x_u32 oy;
     v9x_u32 ox;
     v9x_u32 index;
-    v9x_bmp_header(out, ow, oh, 24ul, 0ul, 0ul, stride * oh);
-    for (oy = 0ul; oy < oh; ++oy) {
+    v9x_bmp_header(out, ow, rows, 24ul, 0ul, 0ul, stride * rows);
+    for (oy = first_row; oy < first_row + rows; ++oy) {
         /* Top-down source rows y0..y1-1 of the region. */
         v9x_u32 y0 = ry + (oy * rh) / oh;
         v9x_u32 y1 = ry + ((oy + 1ul) * rh) / oh;
-        v9x_u8 *row = out + V9X_BMP_HEADER + (oh - 1ul - oy) * stride;
+        v9x_u8 *row = out + V9X_BMP_HEADER + (first_row + rows - 1ul - oy) * stride;
+        if (ow == rw && oh == rh) {
+            /* Unscaled: the box is one pixel, and the averaging below costs
+               several divides a pixel on a CPU without a fast one. */
+            const v9x_u8 *source = pixels +
+                (source_height - 1ul - y0) * source_stride + rx * 3ul;
+            for (index = 0ul; index < ow * 3ul; ++index) row[index] = source[index];
+            for (; index < stride; ++index) row[index] = 0u;
+            continue;
+        }
         if (y1 <= y0) y1 = y0 + 1ul;
         for (ox = 0ul; ox < ow; ++ox) {
             v9x_u32 x0 = rx + (ox * rw) / ow;
@@ -217,6 +230,7 @@ static v9x_u32 v9x_shotxf_index(const v9x_u8 *image24, v9x_u32 width,
     for (y = 0ul; y < height; ++y) {
         const v9x_u8 *row = image24 + y * stride;
         v9x_u8 *target = indices + y * width;
+        v9x_u32 last_key = 0xFFFFFFFFul;  /* no 24-bit colour */
         for (x = 0ul; x < width; ++x) {
             v9x_u32 b = row[x * 3ul];
             v9x_u32 g = row[x * 3ul + 1ul];
@@ -228,6 +242,12 @@ static v9x_u32 v9x_shotxf_index(const v9x_u8 *image24, v9x_u32 width,
                 continue;
             }
             key = (r << 16) | (g << 8) | b;
+            if (key == last_key) {
+                /* Most of a desktop is runs. */
+                target[x] = target[x - 1ul];
+                continue;
+            }
+            last_key = key;
             slot = ((key * 2654435761ul) >> 22) & (V9X_HASH_SLOTS - 1ul);
             for (;;) {
                 v9x_u32 stored = v9x_get32(keys + slot * 4ul);
@@ -303,6 +323,92 @@ static v9x_u32 v9x_shotxf_rle8(const v9x_u8 *indices, v9x_u32 width,
     return at;
 }
 
+/* Turn the 24-bit BMP in `output` into the smallest form `flags` allow. */
+static void v9x_shotxf_pack(v9x_u8 *output, v9x_u32 ow, v9x_u32 oh,
+                            v9x_u32 flags, v9x_u8 *work,
+                            v9x_u32 *output_length, v9x_u32 *output_bits)
+{
+    v9x_u32 colours;
+    v9x_u32 raw8;
+    v9x_u32 header8;
+    v9x_u32 encoded;
+    v9x_u32 y;
+
+    *output_bits = 24ul;
+    *output_length = V9X_BMP_HEADER + v9x_stride24(ow) * oh;
+    if ((flags & (V9X_SHOT_COMPACT | V9X_SHOT_GRAY)) == 0ul) return;
+    colours = v9x_shotxf_index(output + V9X_BMP_HEADER, ow, oh,
+                               (flags & V9X_SHOT_GRAY) != 0ul, work);
+    if (colours == 0ul) return;  /* > 256 colours: keep 24-bit */
+
+    /* The 24-bit image is no longer needed: write the 8-bit one over it,
+       RLE8 when that is smaller than the raw rows. */
+    header8 = V9X_BMP_HEADER + colours * 4ul;
+    raw8 = v9x_stride8(ow) * oh;
+    for (y = 0ul; y < colours * 4ul; ++y) output[V9X_BMP_HEADER + y] = work[y];
+    encoded = v9x_shotxf_rle8(work + V9X_WORK_INDICES, ow, oh,
+                              output + header8, raw8);
+    if (encoded != 0ul && encoded < raw8) {
+        v9x_bmp_header(output, ow, oh, 8ul, 1ul /* BI_RLE8 */, colours, encoded);
+        *output_length = header8 + encoded;
+    } else {
+        v9x_u32 stride = v9x_stride8(ow);
+        v9x_u32 x;
+        for (y = 0ul; y < oh; ++y) {
+            v9x_u8 *row = output + header8 + y * stride;
+            const v9x_u8 *from = work + V9X_WORK_INDICES + y * ow;
+            for (x = 0ul; x < ow; ++x) row[x] = from[x];
+            for (; x < stride; ++x) row[x] = 0u;
+        }
+        v9x_bmp_header(output, ow, oh, 8ul, 0ul, colours, raw8);
+        *output_length = header8 + raw8;
+    }
+    *output_bits = 8ul;
+}
+
+v9x_u32 v9x_shotxf_strip_rows(v9x_u32 output_width, v9x_u32 scale_percent)
+{
+    v9x_u32 scale = scale_percent == 0ul ? 100ul : scale_percent;
+    v9x_u32 rows = (V9X_SHOT_STRIP_MAX - V9X_BMP_HEADER) / v9x_stride24(output_width);
+    /* A strip at 1 percent covers 100 screen rows for each of its own. */
+    v9x_u32 most = V9X_SHOT_STRIP_SOURCE_ROWS * scale / 100ul;
+    if (rows > most) rows = most;
+    return rows == 0ul ? 1ul : rows;
+}
+
+void v9x_shotxf_strip_source(v9x_u32 region_height, v9x_u32 output_height,
+                             v9x_u32 first_row, v9x_u32 rows,
+                             v9x_u32 *source_first, v9x_u32 *source_rows)
+{
+    v9x_u32 last = first_row + rows - 1ul;
+    v9x_u32 start = (last * region_height) / output_height;
+    v9x_u32 end = ((last + 1ul) * region_height) / output_height;
+    if (end <= start) end = start + 1ul;
+    *source_first = (first_row * region_height) / output_height;
+    *source_rows = end - *source_first;
+}
+
+v9x_u16 v9x_shotxf_strip(const v9x_u8 *pixels, v9x_u32 source_first,
+                         v9x_u32 source_rows,
+                         v9x_u32 region_width, v9x_u32 region_height,
+                         v9x_u32 output_width, v9x_u32 output_height,
+                         v9x_u32 first_row, v9x_u32 rows, v9x_u32 flags,
+                         v9x_u8 *output, v9x_u32 output_capacity,
+                         v9x_u8 *work, v9x_u32 work_capacity,
+                         v9x_u32 *output_length, v9x_u32 *output_bits)
+{
+    if (output_capacity < v9x_shotxf_output_capacity(output_width, rows) ||
+        work_capacity < v9x_shotxf_work_capacity(output_width, rows)) {
+        return V9X_SHOTXF_NO_ROOM;
+    }
+    v9x_shotxf_resample(pixels, source_rows, v9x_stride24(region_width),
+                        0ul, 0ul - source_first, region_width, region_height,
+                        output, output_width, output_height, first_row, rows);
+    v9x_shotxf_pack(output, output_width, rows, flags, work,
+                    output_length, output_bits);
+    return V9X_SHOTXF_OK;
+}
+
 v9x_u16 v9x_shotxf_apply(const v9x_u8 *source, v9x_u32 source_length,
                          const V9xShotOptions *options,
                          v9x_u8 *output, v9x_u32 output_capacity,
@@ -321,11 +427,6 @@ v9x_u16 v9x_shotxf_apply(const v9x_u8 *source, v9x_u32 source_length,
     v9x_u32 rh;
     v9x_u32 ow;
     v9x_u32 oh;
-    v9x_u32 colours;
-    v9x_u32 raw8;
-    v9x_u32 header8;
-    v9x_u32 encoded;
-    v9x_u32 y;
     v9x_u16 status;
 
     if (source == 0 || options == 0 || output == 0 || work == 0 ||
@@ -352,40 +453,10 @@ v9x_u16 v9x_shotxf_apply(const v9x_u8 *source, v9x_u32 source_length,
     }
 
     v9x_shotxf_resample(source + pixel_offset, height, source_stride,
-                        rx, ry, rw, rh, output, ow, oh);
+                        rx, ry, rw, rh, output, ow, oh, 0ul, oh);
     *output_width = ow;
     *output_height = oh;
-    *output_bits = 24ul;
-    *output_length = V9X_BMP_HEADER + v9x_stride24(ow) * oh;
-    if ((options->flags & (V9X_SHOT_COMPACT | V9X_SHOT_GRAY)) == 0ul) {
-        return V9X_SHOTXF_OK;
-    }
-    colours = v9x_shotxf_index(output + V9X_BMP_HEADER, ow, oh,
-                               (options->flags & V9X_SHOT_GRAY) != 0ul, work);
-    if (colours == 0ul) return V9X_SHOTXF_OK;  /* > 256 colours: keep 24-bit */
-
-    /* The 24-bit image is no longer needed: write the 8-bit one over it,
-       RLE8 when that is smaller than the raw rows. */
-    header8 = V9X_BMP_HEADER + colours * 4ul;
-    raw8 = v9x_stride8(ow) * oh;
-    for (y = 0ul; y < colours * 4ul; ++y) output[V9X_BMP_HEADER + y] = work[y];
-    encoded = v9x_shotxf_rle8(work + V9X_WORK_INDICES, ow, oh,
-                              output + header8, raw8);
-    if (encoded != 0ul && encoded < raw8) {
-        v9x_bmp_header(output, ow, oh, 8ul, 1ul /* BI_RLE8 */, colours, encoded);
-        *output_length = header8 + encoded;
-    } else {
-        v9x_u32 stride = v9x_stride8(ow);
-        v9x_u32 x;
-        for (y = 0ul; y < oh; ++y) {
-            v9x_u8 *row = output + header8 + y * stride;
-            const v9x_u8 *from = work + V9X_WORK_INDICES + y * ow;
-            for (x = 0ul; x < ow; ++x) row[x] = from[x];
-            for (; x < stride; ++x) row[x] = 0u;
-        }
-        v9x_bmp_header(output, ow, oh, 8ul, 0ul, colours, raw8);
-        *output_length = header8 + raw8;
-    }
-    *output_bits = 8ul;
+    v9x_shotxf_pack(output, ow, oh, options->flags, work,
+                    output_length, output_bits);
     return V9X_SHOTXF_OK;
 }

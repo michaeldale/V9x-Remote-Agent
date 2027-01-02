@@ -270,6 +270,9 @@ void v9x_reset_machine(void);
 int v9x_capture_screenshot(V9xConnection *conn, unsigned long request_id,
                            const unsigned char *payload,
                            unsigned long length);
+int v9x_stream_screenshot(V9xConnection *conn, unsigned long request_id,
+                          const unsigned char *payload,
+                          unsigned long length);
 int v9x_handle_input(V9xConnection *conn, unsigned long request_id,
                      const unsigned char *payload, unsigned long length);
 int v9x_handle_target_input(V9xConnection *conn, unsigned long request_id,

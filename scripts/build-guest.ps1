@@ -210,6 +210,7 @@ $helperLinkFile = Join-Path $outputDir 'V9XSHOT.LNK'
 if ($LASTEXITCODE -ne 0) {
     throw 'Open Watcom failed to compile src\guest\screenshot_helper.c.'
 }
+$helperShaping = Join-Path $outputDir 'src_common_shotxf.obj'
 $helperLinkLines = @(
     'format windows nt',
     'runtime windows=4.0',
@@ -220,6 +221,7 @@ $helperLinkLines = @(
     "option map='$helperMapFile'",
     "name '$helperExecutable'",
     "file '$helperObject'",
+    "file '$helperShaping'",
     "library '$(Join-Path $watcomRoot 'lib386\nt\kernel32.lib')'",
     "library '$(Join-Path $watcomRoot 'lib386\nt\user32.lib')'",
     "library '$(Join-Path $watcomRoot 'lib386\nt\gdi32.lib')'"
@@ -231,6 +233,7 @@ $helperDumpText = (@(& $dumper -e $helperExecutable 2>&1)) -join "`n"
 if ($LASTEXITCODE -ne 0) { throw 'wdump could not inspect V9XSHOT.EXE.' }
 foreach ($requiredImport in @('BitBlt', 'CreateCompatibleBitmap',
                                'CreateCompatibleDC', 'GetDIBits',
+                               'CreateDIBSection', 'GdiFlush',
                                'SetErrorMode')) {
     if ($helperDumpText -notmatch "(?im)\s$([regex]::Escape($requiredImport))\s*$") {
         throw "Screenshot helper is missing expected import $requiredImport."

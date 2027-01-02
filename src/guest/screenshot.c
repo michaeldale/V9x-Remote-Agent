@@ -340,3 +340,199 @@ cleanup:
     return v9x_send_frame(conn, V9X_MSG_SCREENSHOT_RESPONSE, request_id,
                           conn->screen_response, response_offset);
 }
+
+/* No strip for this long and the capture has failed. The time is per strip,
+   not for the whole screen: on an 8-bit bus a full read-back takes many
+   seconds, and a limit on the total would kill a capture that is working. */
+#define V9X_STRIP_TIMEOUT 15000ul
+
+/* Read exactly `length` bytes from the helper's pipe. */
+static int v9x_strip_read(HANDLE pipe_handle, HANDLE process, unsigned char *data,
+                          DWORD length, DWORD *native_error)
+{
+    DWORD last_tick = GetTickCount();
+    DWORD available;
+    DWORD received;
+    int exited = 0;
+    while (length != 0ul) {
+        available = 0ul;
+        if (!PeekNamedPipe(pipe_handle, 0, 0ul, 0, &available, 0)) {
+            /* The helper closed its end: its exit code says why. */
+            *native_error = GetLastError();
+            if (WaitForSingleObject(process, 1000ul) == WAIT_OBJECT_0 &&
+                GetExitCodeProcess(process, &available) && available != 0ul)
+                *native_error = available;
+            return 0;
+        }
+        if (available != 0ul) {
+            if (available > length) available = length;
+            if (!ReadFile(pipe_handle, data, available, &received, 0) ||
+                received == 0ul) {
+                *native_error = GetLastError();
+                return 0;
+            }
+            data += received;
+            length -= received;
+            last_tick = GetTickCount();
+            continue;
+        }
+        /* The helper may exit with its last bytes still in the pipe, so look
+           once more after seeing it gone. */
+        if (exited) {
+            if (!GetExitCodeProcess(process, native_error) ||
+                *native_error == 0ul) *native_error = ERROR_BROKEN_PIPE;
+            return 0;
+        }
+        if (GetTickCount() - last_tick > V9X_STRIP_TIMEOUT) {
+            *native_error = ERROR_TIMEOUT;
+            return 0;
+        }
+        /* Waiting on the process, not Sleep, so its exit ends the wait. */
+        if (WaitForSingleObject(process, 10ul) == WAIT_OBJECT_0) exited = 1;
+    }
+    return 1;
+}
+
+static int v9x_start_strip_helper(const unsigned char *options, HANDLE *pipe_handle,
+                                  HANDLE *process_handle, DWORD *native_error)
+{
+    static const char digits[] = "0123456789ABCDEF";
+    STARTUPINFOA startup;
+    PROCESS_INFORMATION process;
+    HANDLE write_local = 0;
+    HANDLE write_child = 0;
+    char command_line[96];
+    unsigned long index;
+    unsigned long at;
+    BOOL created;
+
+    for (index = 0ul; index < sizeof(startup); ++index)
+        ((unsigned char *)&startup)[index] = 0u;
+    for (at = 0ul; v9x_screen_helper[at] != '\0'; ++at)
+        command_line[at] = v9x_screen_helper[at];
+    command_line[at++] = ' ';
+    command_line[at++] = '/';
+    command_line[at++] = 'S';
+    for (index = 0ul; index < V9X_SHOT_OPTIONS_SIZE; ++index) {
+        command_line[at++] = digits[options[index] >> 4];
+        command_line[at++] = digits[options[index] & 15u];
+    }
+    command_line[at] = '\0';
+
+    /* As in execute.c: only the child's copy of the write end is inheritable. */
+    if (!CreatePipe(pipe_handle, &write_local, 0, 16384ul)) {
+        *native_error = GetLastError();
+        *pipe_handle = 0;
+        return 0;
+    }
+    if (!DuplicateHandle(GetCurrentProcess(), write_local, GetCurrentProcess(),
+                         &write_child, 0ul, TRUE, DUPLICATE_SAME_ACCESS)) {
+        *native_error = GetLastError();
+        CloseHandle(write_local);
+        return 0;
+    }
+    CloseHandle(write_local);
+    startup.cb = sizeof(startup);
+    startup.dwFlags = STARTF_USESTDHANDLES;
+    startup.hStdOutput = write_child;
+    created = CreateProcessA(v9x_screen_helper, command_line, 0, 0, TRUE,
+                             CREATE_NEW_PROCESS_GROUP, 0, 0, &startup, &process);
+    if (!created) *native_error = GetLastError();
+    CloseHandle(write_child);
+    if (!created) return 0;
+    CloseHandle(process.hThread);
+    *process_handle = process.hProcess;
+    return 1;
+}
+
+int v9x_stream_screenshot(V9xConnection *conn, unsigned long request_id,
+                          const unsigned char *payload,
+                          unsigned long length)
+{
+    V9xShotOptions options;
+    v9x_u8 wire[V9X_SHOT_OPTIONS_SIZE];
+    unsigned char size_bytes[4];
+    HANDLE pipe_handle = 0;
+    HANDLE process = 0;
+    DWORD native_error = 0ul;
+    DWORD strip_length;
+    DWORD strips = 0ul;
+    DWORD total = 0ul;
+    DWORD crc = v9x_crc32_begin();
+    int connected = 1;
+    int success = 0;
+
+    if (!v9x_shot_options_decode(payload, length, &options)) {
+        return v9x_screen_error(conn, request_id, V9X_STATUS_INVALID_PAYLOAD,
+                                ERROR_INVALID_PARAMETER,
+                                "invalid screenshot options");
+    }
+    if (v9x_execution_any_active(conn->machine)) {
+        return v9x_screen_error(conn, request_id, V9X_STATUS_BUSY, 0ul,
+                                "execution active");
+    }
+    if (!v9x_desktop_ready()) {
+        return v9x_screen_error(conn, request_id, V9X_STATUS_BUSY, 0ul,
+                                "desktop not ready for screenshot");
+    }
+    v9x_shot_options_encode(&options, wire);
+    EnterCriticalSection(&conn->machine->screenshot_lock);
+    v9x_log_line("screenshot-stream-start");
+    if (!v9x_start_strip_helper(wire, &pipe_handle, &process, &native_error))
+        goto cleanup;
+    /* Each message is a length and that many bytes, relayed as they are; a
+       zero length introduces the 12-byte summary. The request is decoded by
+       now, so its buffer holds the strips. */
+    for (;;) {
+        if (!v9x_strip_read(pipe_handle, process, size_bytes, 4ul, &native_error))
+            goto cleanup;
+        strip_length = v9x_read_u32(size_bytes);
+        if (strip_length == 0ul) break;
+        if (strip_length > V9X_MAX_PAYLOAD) {
+            native_error = ERROR_INVALID_DATA;
+            goto cleanup;
+        }
+        if (!v9x_strip_read(pipe_handle, process, conn->payload, strip_length,
+                            &native_error)) goto cleanup;
+        crc = v9x_crc32_update(crc, conn->payload, strip_length);
+        if (!v9x_send_frame(conn, V9X_MSG_SCREENSHOT_STRIP, request_id,
+                            conn->payload, strip_length)) {
+            connected = 0;
+            goto cleanup;
+        }
+        ++strips;
+        total += strip_length;
+    }
+    if (!v9x_strip_read(pipe_handle, process, conn->screen_response, 12ul,
+                        &native_error)) goto cleanup;
+    v9x_write_u32(conn->screen_response + 12, strips);
+    v9x_write_u32(conn->screen_response + 16, total);
+    v9x_write_u32(conn->screen_response + 20, v9x_crc32_end(crc));
+    success = 1;
+
+cleanup:
+    if (process != 0) {
+        if (WaitForSingleObject(process, success ? 1000ul : 0ul) != WAIT_OBJECT_0) {
+            (void)TerminateProcess(process, ERROR_TIMEOUT);
+            (void)WaitForSingleObject(process, 1000ul);
+        }
+        CloseHandle(process);
+    }
+    if (pipe_handle != 0) CloseHandle(pipe_handle);
+    LeaveCriticalSection(&conn->machine->screenshot_lock);
+    if (!connected) return 0;
+    if (!success) {
+        v9x_log_line("screenshot-stream-failed");
+        if (native_error == ERROR_INVALID_PARAMETER) {
+            return v9x_screen_error(conn, request_id, V9X_STATUS_INVALID_PAYLOAD,
+                                    native_error,
+                                    "invalid screenshot options (unknown flag, "
+                                    "scale over 100 or region off screen)");
+        }
+        return v9x_screen_error(conn, request_id, V9X_STATUS_IO_FAILED,
+                                native_error, "screenshot helper failed");
+    }
+    v9x_log_line("screenshot-complete");
+    return v9x_send_frame(conn, V9X_MSG_SCREENSHOT_COMPLETE, request_id,
+                          conn->screen_response, 24ul);
+}

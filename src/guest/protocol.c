@@ -399,6 +399,10 @@ int v9x_serve_client(V9xConnection *conn)
             if (!v9x_capture_screenshot(conn, header.request_id,
                                         conn->payload,
                                         header.payload_length)) return 0;
+        } else if (header.type == V9X_MSG_SCREENSHOT_STREAM_REQUEST) {
+            if (!v9x_stream_screenshot(conn, header.request_id,
+                                       conn->payload,
+                                       header.payload_length)) return 0;
         } else if (header.type == V9X_MSG_DESKTOP_WAIT_REQUEST) {
             if (!v9x_handle_desktop_wait(conn, header.request_id, conn->payload,
                                          header.payload_length)) return 0;

@@ -187,6 +187,22 @@ have no bit: hosts send them and treat `UNSUPPORTED_OPERATION` (the DOS agent
 answers it too) as "not available", or skip the attempt when `BuildId` is a
 release (`v<version>`) older than 0.21.0.
 
+## Screenshot stream (agents after 0.21.0)
+
+Detected the same way: hosts send it and fall back to `SCREENSHOT_REQUEST` on
+`UNSUPPORTED_OPERATION`, and do not send it to a release up to 0.21.0. The
+picture comes back as it is read, with no file in the guest.
+
+- `SCREENSHOT_STREAM_REQUEST` (`0x0051`): the 24-byte screenshot options block.
+- `SCREENSHOT_STRIP` (`0x9051`), one or more, top strip first: u32 first row,
+  u32 rows, then a complete BMP of those rows.
+- `SCREENSHOT_COMPLETE` (`0x8051`): u32 width, height, screen bits per pixel,
+  strip count, total strip payload bytes and their CRC32.
+
+A failure is an `ERROR_RESPONSE`, which may follow some strips. The agent
+allows 15 s per strip rather than a limit on the whole capture. Moving things
+can differ between strips.
+
 ## Discovery (mDNS / DNS-SD)
 
 Separate from the TCP protocol. With `AGENT.INI [agent] discovery=1` the Win9x

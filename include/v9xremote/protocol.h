@@ -134,6 +134,11 @@
 #define V9X_MSG_RESET_ACCEPTED   0x8043u
 #define V9X_MSG_SCREENSHOT_REQUEST  0x0050u
 #define V9X_MSG_SCREENSHOT_RESPONSE 0x8050u
+/* The capture as strips over the connection, with no file in the guest
+   (after 0.21.0, detected like FILE_FIND). */
+#define V9X_MSG_SCREENSHOT_STREAM_REQUEST 0x0051u
+#define V9X_MSG_SCREENSHOT_STRIP    0x9051u
+#define V9X_MSG_SCREENSHOT_COMPLETE 0x8051u
 #define V9X_MSG_INPUT_REQUEST       0x0060u
 #define V9X_MSG_INPUT_RESPONSE      0x8060u
 #define V9X_MSG_INPUT_TARGET_REQUEST 0x0066u
